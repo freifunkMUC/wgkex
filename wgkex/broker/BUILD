@@ -206,6 +206,7 @@ py_test(
         "//wgkex/broker:app",
         "//wgkex/common:mqtt",
         "//wgkex/config:config",
+        requirement("waitress"),
     ],
     size="small",
 )

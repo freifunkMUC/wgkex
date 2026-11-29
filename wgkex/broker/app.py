@@ -1564,6 +1564,15 @@ def join_host_port(host: str, port: str) -> str:
 mqtt.init_app(app)
 
 
+def _serve(host: str | None, port: int | None) -> None:
+    """Serves the app with waitress.
+
+    waitress removes X-Forwarded-For when it has no trusted proxy. Keep the header:
+    client_address() decides with broker.trusted_proxies if it trusts it.
+    """
+    serve(app, host=host, port=port, clear_untrusted_proxy_headers=False)
+
+
 if __name__ == "__main__":
     listen_host = None
     listen_port = None
@@ -1586,4 +1595,4 @@ if __name__ == "__main__":
             target=reclaim_loop, args=(threading.Event(),), daemon=True
         ).start()
 
-    serve(app, host=listen_host, port=listen_port)
+    _serve(listen_host, listen_port)

@@ -3,6 +3,7 @@
 The Gluon package ffmuc-mesh-vpn-wireguard-vxlan relies on the exact response shapes asserted here.
 """
 
+import http.client
 import importlib
 import ipaddress
 import json
@@ -10,6 +11,8 @@ import sys
 import threading
 import unittest
 from unittest import mock
+
+import waitress
 
 from wgkex.common.mqtt import CONNECTED_PEERS_METRIC
 from wgkex.config import config
@@ -493,6 +496,39 @@ class BrokerRateLimitTest(BrokerTestCase):
             resp = self.post_from("v1", "192.0.2.2", remote="198.51.100.7")
         self.assertEqual(resp.status_code, 200)
         self.app.mqtt.publish.assert_not_called()
+
+    def test_forwarded_for_reaches_app_through_waitress(self):
+        """waitress keeps X-Forwarded-For, so clients behind a trusted proxy get their own limit."""
+        servers = []
+
+        def create_server(app, **kwargs):
+            servers.append(waitress.create_server(app, **kwargs))
+            servers[0].run()
+
+        self.limit()
+        with mock.patch.object(self.app, "serve", side_effect=create_server):
+            thread = threading.Thread(
+                target=self.app._serve, args=("127.0.0.1", 0), daemon=True
+            )
+            thread.start()
+            while not servers:
+                threading.Event().wait(0.01)
+        server = servers[0]
+        self.addCleanup(server.close)
+        trusted = [ipaddress.ip_network("127.0.0.0/8")]
+        with mock.patch.object(config.get_config().broker, "trusted_proxies", trusted):
+            for client in ("192.0.2.1", "192.0.2.2"):
+                self.app.mqtt.reset_mock()
+                conn = http.client.HTTPConnection("127.0.0.1", server.effective_port)
+                conn.request(
+                    "POST",
+                    "/api/v1/wg/key/exchange",
+                    json.dumps({"domain": _DOMAIN, "public_key": _PUBKEY}),
+                    {"X-Forwarded-For": client},
+                )
+                self.assertEqual(conn.getresponse().status, 200)
+                conn.close()
+                self.app.mqtt.publish.assert_called_once()
 
     def test_log_client_ip(self):
         self.add_worker("gw1", 10)
