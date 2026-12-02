@@ -21,6 +21,7 @@ from flask.app import Flask as Flask_app
 from flask_mqtt import Mqtt
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from waitress import serve
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from wgkex.broker import observability
 from wgkex.broker.assignments import Assignment, AssignmentHistory
@@ -101,6 +102,10 @@ class KeyExchange:
         return cls(public_key=public_key, domain=domain, location=location)
 
 
+# Largest accepted request body in bytes. Legitimate requests are well below 1 KiB.
+MAX_REQUEST_BYTES = 16 * 1024
+
+
 def _fetch_app_config() -> Flask_app:
     """Creates the Flask app from configuration.
 
@@ -108,6 +113,7 @@ def _fetch_app_config() -> Flask_app:
         A created Flask app.
     """
     app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
     mqtt_cfg = config.get_config().mqtt
     app.config["MQTT_BROKER_URL"] = mqtt_cfg.broker_url
     app.config["MQTT_BROKER_PORT"] = mqtt_cfg.broker_port
@@ -319,6 +325,15 @@ def _client_log_suffix(address: str | None) -> str:
     return f", Client: {address}" if config.get_config().broker.log_client_ip else ""
 
 
+@app.before_request
+def _reject_oversized_request() -> tuple[dict, int] | None:
+    """Rejects requests with a large declared body before anything parses it."""
+    if (request.content_length or 0) > MAX_REQUEST_BYTES:
+        KEY_EXCHANGE_REQUESTS.labels("all", "invalid").inc()
+        return {"error": {"message": "Request too large"}}, 413
+    return None
+
+
 def _is_rate_limited(api: str, key: str, address: str | None) -> bool:
     """Takes a rate limit token for the current request, returns True if the request is limited."""
     allowed, limit = rate_limiter.allow(address)
@@ -355,6 +370,8 @@ def wg_api_v1_key_exchange() -> tuple[Response | dict, int]:
     """
     try:
         data = KeyExchange.from_dict(request.get_json(force=True))
+    except RequestEntityTooLarge:
+        raise
     except Exception as ex:  # noqa: BLE001
         logger.error(
             "Exception occurred in /api/v1/wg/key/exchange: %s", ex, exc_info=True
@@ -393,6 +410,8 @@ def wg_api_v2_key_exchange() -> tuple[Response | dict, int]:
     """
     try:
         data = KeyExchange.from_dict(request.get_json(force=True))
+    except RequestEntityTooLarge:
+        raise
     except Exception as ex:  # noqa: BLE001
         logger.error(
             "Exception occurred in /api/v2/wg/key/exchange: %s", ex, exc_info=True
@@ -1570,7 +1589,13 @@ def _serve(host: str | None, port: int | None) -> None:
     waitress removes X-Forwarded-For when it has no trusted proxy. Keep the header:
     client_address() decides with broker.trusted_proxies if it trusts it.
     """
-    serve(app, host=host, port=port, clear_untrusted_proxy_headers=False)
+    serve(
+        app,
+        host=host,
+        port=port,
+        clear_untrusted_proxy_headers=False,
+        max_request_body_size=MAX_REQUEST_BYTES,
+    )
 
 
 if __name__ == "__main__":
