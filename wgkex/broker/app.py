@@ -1099,7 +1099,7 @@ def wg_api_v3_switch() -> tuple[Response | dict, int]:
     Replies: 200 {"Message": "OK", "site", "pgw", "hold"} when the switch is
     stored; 409 when the node must try again later (no fresh handshake yet, or
     the pgw drains); 400 for an invalid query; 500 when the switch could not be
-    stored (try again).
+    stored and 503 when rate limited like /config (try again).
     """
     parker_cfg = config.get_config().parker
     if not parker_cfg.enabled or not parker_cfg.sites:
@@ -1127,6 +1127,10 @@ def wg_api_v3_switch() -> tuple[Response | dict, int]:
         or time.monotonic() - reported[1] > _handshake_max_age()
     ):
         return {"error": {"message": "No fresh handshake on this pgw yet"}}, 409
+
+    # 503, not 429: nodes give up on 4xx other than 409 and retry on 5xx
+    if _is_rate_limited("v3", pubkey, _client_address()):
+        return {"error": {"message": "Too many requests, please try again later"}}, 503
 
     logger.info("Switch of %s to %s in site %s", pubkey, pgw, site)
     try:
