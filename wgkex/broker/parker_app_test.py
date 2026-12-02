@@ -1288,6 +1288,29 @@ class TestBrokerApp(unittest.TestCase):
             handle(None, None, _message("parker/wireguard-worker/gw9/handshake", raw))
             mqtt.publish.assert_not_called()
 
+    def test_switch_is_rate_limited(self):
+        cfg = _multisite_config()
+        self._handshake(cfg, "muc2")
+        query = {"pubkey": _PUBLIC_KEY, "site": "muc", "pgw": "muc2"}
+        self.broker_app.rate_limiter = self.broker_app.RateLimiter(
+            per_client_requests=1,
+            per_client_period=60,
+            global_requests=0,
+            global_period=60,
+        )
+        with (
+            mock.patch.object(self.broker_app.config, "get_config", return_value=cfg),
+            mock.patch.object(self.broker_app, "mqtt"),
+            mock.patch.object(self.broker_app, "site_ipams", self._site_ipams()),
+        ):
+            client = self.broker_app.app.test_client()
+            self.assertEqual(
+                client.get("/api/v3/switch", query_string=query).status_code, 200
+            )
+            self.assertEqual(
+                client.get("/api/v3/switch", query_string=query).status_code, 503
+            )
+
     def test_switch_needs_fresh_handshake_on_new_pgw(self):
         cfg = _multisite_config()
         self.broker_app.handshakes.clear()
