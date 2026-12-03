@@ -395,6 +395,26 @@ class BrokerAppTest(BrokerTestCase):
         )
 
 
+class BrokerRequestSizeTest(BrokerTestCase):
+    def test_oversized_body_rejected_before_parsing(self):
+        for version in ("v1", "v2"):
+            with mock.patch("flask.wrappers.Request.get_json") as get_json:
+                resp = self.client.post(
+                    f"/api/{version}/wg/key/exchange",
+                    data=b"x" * (self.app.MAX_REQUEST_BYTES + 1),
+                    content_type="application/x-www-form-urlencoded",
+                )
+                get_json.assert_not_called()
+            self.assertEqual(resp.status_code, 413)
+        self.app.mqtt.publish.assert_not_called()
+
+    def test_normal_body_accepted(self):
+        self.assertEqual(
+            self.post("v1", {"domain": _DOMAIN, "public_key": _PUBKEY}).status_code,
+            200,
+        )
+
+
 class BrokerRateLimitTest(BrokerTestCase):
     """Rate-limited requests get the normal 200 response, but the key is not published again."""
 

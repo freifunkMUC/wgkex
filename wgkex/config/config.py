@@ -467,7 +467,7 @@ class RateLimit:
     per_client_period: int = 60
     global_requests: int = 6000
     global_period: int = 60
-    ipv6_prefix_length: int = 64
+    ipv6_prefix_length: int = 56
     max_tracked_clients: int = 100000
 
     @classmethod

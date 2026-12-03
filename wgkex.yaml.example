@@ -138,7 +138,9 @@ rate_limit:
   # Token bucket over all clients
   global_requests: 6000
   global_period: 60
-  ipv6_prefix_length: 64
+  # IPv6 clients share one bucket per prefix of this length (a /56 is the smallest common
+  # customer allocation; use 64 to limit per subnet)
+  ipv6_prefix_length: 56
   max_tracked_clients: 100000
 # [broker] Optional: client address handling
 broker:
