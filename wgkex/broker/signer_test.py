@@ -55,7 +55,7 @@ class TestSigner(unittest.TestCase):
         data = b'{"result":"ok"}\n'
         signature = base64.b64decode(self.signer.sign_response(data))
         self.assertEqual(len(signature), 64)
-        self.assertTrue(private_key.public_key().verify(signature, data) is None)
+        private_key.public_key().verify(signature, data)
 
     def test_signature_matches_ecdsa_era_vector(self):
         data = b'{"result":"ok"}\n'
@@ -98,7 +98,7 @@ class TestSigner(unittest.TestCase):
         data = b"response\n"
         signature = base64.b64decode(self.signer.sign_response(data))
         self.assertEqual(signature[:10], b"Ed" + fingerprint)
-        self.assertTrue(private_key.public_key().verify(signature[10:], data) is None)
+        private_key.public_key().verify(signature[10:], data)
 
     def test_signify_key_rejects_passphrase_protected_key(self):
         config._parsed_config = _parker_config(
