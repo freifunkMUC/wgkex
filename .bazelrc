@@ -1,2 +1,6 @@
 # Enable Bzlmod for every Bazel command
 common --enable_bzlmod
+
+# Bash bootstrap, venv created at start: the runtime image needs no system Python and cp -L keeps working
+build --@rules_python//python/config_settings:bootstrap_impl=script
+build --@rules_python//python/config_settings:venvs_use_declare_symlink=no
