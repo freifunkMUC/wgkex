@@ -4,6 +4,8 @@ import importlib
 import sys
 import unittest
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
 from wgkex.config import config
 
 
@@ -53,7 +55,21 @@ class TestSigner(unittest.TestCase):
         data = b'{"result":"ok"}\n'
         signature = base64.b64decode(self.signer.sign_response(data))
         self.assertEqual(len(signature), 64)
-        self.assertTrue(private_key.verifying_key.verify(signature, data))
+        self.assertTrue(private_key.public_key().verify(signature, data) is None)
+
+    def test_signature_matches_ecdsa_era_vector(self):
+        data = b'{"result":"ok"}\n'
+        expected = bytes.fromhex(
+            "87a8d9de27c385d1b2698968bfe31724510c83b62d2ef107c8558b5017e83e61"
+            "cfbf66b64cc4ccee0ec5d13e2b70906d18c47d36e9955e2569c0879295649a0e"
+        )
+        self.assertEqual(base64.b64decode(self.signer.sign_response(data)), expected)
+        public_key = Ed25519PublicKey.from_public_bytes(
+            bytes.fromhex(
+                "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+            )
+        )
+        public_key.verify(expected, data)
 
     @staticmethod
     def _signify_key(kdfrounds: int = 0, valid_checksum: bool = True) -> bytearray:
@@ -82,7 +98,7 @@ class TestSigner(unittest.TestCase):
         data = b"response\n"
         signature = base64.b64decode(self.signer.sign_response(data))
         self.assertEqual(signature[:10], b"Ed" + fingerprint)
-        self.assertTrue(private_key.verifying_key.verify(signature[10:], data))
+        self.assertTrue(private_key.public_key().verify(signature[10:], data) is None)
 
     def test_signify_key_rejects_passphrase_protected_key(self):
         config._parsed_config = _parker_config(
