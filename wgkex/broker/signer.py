@@ -3,7 +3,7 @@ import hashlib
 from enum import Enum
 from functools import cache
 
-import ecdsa
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from wgkex.config import config
 
@@ -47,12 +47,12 @@ class KeyType(Enum):
 
 
 @cache
-def get_private_key() -> tuple[KeyType, ecdsa.SigningKey, bytes | None]:
+def get_private_key() -> tuple[KeyType, Ed25519PrivateKey, bytes | None]:
     """
     Retrieve the private key from the configuration.
 
     Returns:
-        (KeyType, ecdsa.SigningKey, Optional[bytes]): The type of the private key, the private key object and if KeyType == SIGNIFY the fingerprint.
+        (KeyType, Ed25519PrivateKey, Optional[bytes]): The type of the private key, the private key object and if KeyType == SIGNIFY the fingerprint.
     """
     if not config.get_config().parker.enabled:
         raise ValueError("Response signing is not available in non-parker mode.")
@@ -99,9 +99,7 @@ def get_private_key() -> tuple[KeyType, ecdsa.SigningKey, bytes | None]:
             f"Invalid private key length for signing key: {len(privkey_bytes)} bytes. Expected 32 (raw) or 104 (signify)."
         )
 
-    privkey = ecdsa.SigningKey.from_string(
-        privkey_bytes, curve=ecdsa.Ed25519, hashfunc=hashlib.sha512
-    )
+    privkey = Ed25519PrivateKey.from_private_bytes(privkey_bytes)
 
     return (keytype, privkey, fingerprint_bytes)
 
@@ -121,7 +119,7 @@ def sign_response(data: bytes) -> bytes:
         (bytes): The base64-encoded signature of the data.
     """
     keytype, privkey, fingerprint = get_private_key()
-    raw_signature = privkey.sign_deterministic(data, hashfunc=hashlib.sha512)
+    raw_signature = privkey.sign(data)
 
     if keytype == KeyType.SIGNIFY:
         assert fingerprint is not None, "Fingerprint must be set for SIGNIFY key type."
