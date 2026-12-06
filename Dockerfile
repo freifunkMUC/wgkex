@@ -18,6 +18,9 @@ FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0
 WORKDIR /wgkex
 
 COPY --from=builder /wgkex/bazel /wgkex/
+# Compose healthchecks run "python3": link the bundled interpreter (Debian slim has none)
+RUN set -e; py=$(echo /wgkex/wgkex/broker/app.runfiles/rules_python++python+python_3_*/bin/python3); \
+    test -x "$py"; ln -s "$py" /usr/local/bin/python3; python3 -c 'import socket, ssl'
 
 COPY entrypoint /entrypoint
 
