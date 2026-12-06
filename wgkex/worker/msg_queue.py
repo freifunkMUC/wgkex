@@ -1,20 +1,21 @@
 import json
 import threading
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from ipaddress import IPv6Network
 from queue import Empty, Queue
 from typing import NamedTuple
 
 from wgkex.common import logger
 from wgkex.worker.netlink import (
+    ParkerPeerIndex,
     ParkerWireGuardClient,
     PeerMutationError,
     WireGuardClient,
-    get_parker_prefixes_for_peer,
     link_handler,
     parker_link_handler,
-    parker_prefix_owned_by_other_peer,
+    parker_peer_index,
 )
 from wgkex.worker.observability import PEER_OPS, QUEUE_DEPTH
 from wgkex.worker.peer_state import PeerMutationCoordinator, peer_mutations
@@ -68,6 +69,56 @@ QUEUE_DEPTH.set_function(lambda: q.qsize())
 
 # Maximum number of queued operations processed at once
 _MAX_BATCH = 256
+# Seconds a WireGuard dump of the Parker peers is reused
+_PEER_CACHE_MAX_AGE = 30.0
+
+
+class ParkerPeerCache:
+    """The Parker peers of wg-nodes, for the queue processor thread only.
+
+    A WireGuard dump costs O(peers), and every node sends an update every few minutes. Thus the
+    queue reuses one dump and applies its own changes to it. It dumps again after max_age, after
+    an error, and after another thread (the stale peer cleanup) removed a peer.
+    """
+
+    def __init__(
+        self,
+        max_age: float = _PEER_CACHE_MAX_AGE,
+        clock: Callable[[], float] = time.monotonic,
+        wg_interface: str = "wg-nodes",
+    ) -> None:
+        self.max_age = max_age
+        self.clock = clock
+        self.wg_interface = wg_interface
+        self._index: ParkerPeerIndex | None = None
+        self._dumped_at = 0.0
+        self._removals = 0
+
+    def get(
+        self, coordinator: PeerMutationCoordinator, prefix_length: int
+    ) -> ParkerPeerIndex:
+        removals = coordinator.removals
+        if (
+            self._index is None
+            or removals != self._removals
+            or self.clock() - self._dumped_at >= self.max_age
+        ):
+            # Read before the dump, so a removal during the dump causes another dump.
+            self._removals = removals
+            self._dumped_at = self.clock()
+            self._index = parker_peer_index(self.wg_interface, prefix_length)
+        return self._index
+
+    def removed(self, public_key: str, removals: int) -> None:
+        """Records an own removal, removals is the return value of coordinator.forget()."""
+        if self._index is None:
+            return
+        self._index.remove_peer(public_key)
+        if removals == self._removals + 1:
+            self._removals = removals
+
+    def invalidate(self) -> None:
+        self._index = None
 
 
 @dataclass
@@ -78,11 +129,13 @@ class ParkerOptions:
         prefix_length: The prefix length of the node prefixes (Range6) assigned by the broker.
         initial_handshake_grace: Seconds a new peer is protected from stale peer cleanup.
         coordinator: Serializes queue updates and cleanup of the same peer or prefix.
+        peer_cache: The current Parker peers.
     """
 
     prefix_length: int = 63
     initial_handshake_grace: float = 600
     coordinator: PeerMutationCoordinator = peer_mutations
+    peer_cache: ParkerPeerCache = field(default_factory=ParkerPeerCache)
 
 
 parker_options = ParkerOptions()
@@ -147,55 +200,87 @@ def process_parker_item(item: str, options: ParkerOptions | None = None) -> None
     """Adds, moves or removes a Parker peer from a JSON queue item.
 
     Routes of prefixes previously assigned to the peer are removed after the new state is
-    installed. Old route deletions which fail are retried by the stale peer cleanup.
+    installed. Old route deletions which fail are retried by the stale peer cleanup. If the peer
+    is already up to date, the WireGuard peer is not changed.
     """
     options = options or parker_options
     public_key, range6, keepalive, remove = parse_parker_item(
         item, options.prefix_length
     )
     coordinator = options.coordinator
-    previous_ranges6 = tuple(
-        get_parker_prefixes_for_peer("wg-nodes", public_key, options.prefix_length)
+    cache = options.peer_cache
+    previous_ranges6 = cache.get(coordinator, options.prefix_length).prefixes(
+        public_key
     )
+    with coordinator.peer_lock(public_key, [range6, *previous_ranges6]):
+        try:
+            _apply_parker_item(options, public_key, range6, keepalive, remove)
+        except Exception:
+            cache.invalidate()
+            raise
+
+
+def _apply_parker_item(
+    options: ParkerOptions,
+    public_key: str,
+    range6: str,
+    keepalive: int | None,
+    remove: bool,
+) -> None:
+    coordinator = options.coordinator
+    cache = options.peer_cache
+    # Again with the lock held: the stale peer cleanup can have removed the peer.
+    index = cache.get(coordinator, options.prefix_length)
     client = ParkerWireGuardClient(
         public_key=public_key,
         range6=range6,
         keepalive=keepalive,
         remove=remove,
-        previous_ranges6=previous_ranges6,
+        previous_ranges6=index.prefixes(public_key),
     )
-    logger.info(
-        "Processing queue %s for key %s with range %s",
-        "removal" if client.remove else "update",
-        client.public_key,
-        client.range6,
-    )
-    with coordinator.peer_lock(client.public_key, [range6, *previous_ranges6]):
-        if client.remove:
-            # The broker de-selected this worker for the node. Like the stale peer cleanup: keep
-            # the route if another peer owns the prefix by now, and forget the peer so a later
-            # re-add gets a fresh grace. Provisioning state is not refreshed for removals.
-            preserve = parker_prefix_owned_by_other_peer(
-                "wg-nodes", client.range6, client.public_key, options.prefix_length
-            )
-            result = parker_link_handler(client, preserve_parker_route=preserve)
-            coordinator.forget(client.public_key)
-            logger.debug(result)
-            return
-        coordinator.record_provisioned(
-            client.public_key, options.initial_handshake_grace
+    if remove:
+        logger.info(
+            "Processing queue removal for key %s with range %s", public_key, range6
         )
-        try:
-            result = link_handler(client)
-        except PeerMutationError as error:
-            if error.operation == "wireguard" and not error.operations:
-                coordinator.forget(client.public_key)
-            if error.operation.startswith("old_route:"):
-                coordinator.record_pending_parker_route(
-                    error.operation.removeprefix("old_route:")
-                )
-            raise
+        # The broker de-selected this worker for the node. Like the stale peer cleanup: keep
+        # the route if another peer owns the prefix by now, and forget the peer so a later
+        # re-add gets a fresh grace. Provisioning state is not refreshed for removals.
+        result = parker_link_handler(
+            client,
+            preserve_parker_route=index.owned_by_other_peer(range6, public_key),
+        )
+        cache.removed(public_key, coordinator.forget(public_key))
         logger.debug(result)
+        return
+    current = index.peers.get(public_key)
+    unchanged = (
+        current is not None
+        and current.allowed_ips == {range6}
+        and keepalive in (None, current.keepalive)
+    )
+    if unchanged:
+        logger.debug(
+            "Queue update for key %s with range %s is unchanged", public_key, range6
+        )
+    else:
+        logger.info(
+            "Processing queue update for key %s with range %s", public_key, range6
+        )
+    coordinator.record_provisioned(public_key, options.initial_handshake_grace)
+    try:
+        result = parker_link_handler(client, update_peer=not unchanged)
+    except PeerMutationError as error:
+        if error.operation == "wireguard" and not error.operations:
+            coordinator.forget(public_key)
+        if error.operation.startswith("old_route:"):
+            coordinator.record_pending_parker_route(
+                error.operation.removeprefix("old_route:")
+            )
+        raise
+    if keepalive is None and current is not None:
+        keepalive = current.keepalive
+    index.set_peer(public_key, range6, keepalive)
+    logger.debug(result)
 
 
 def process_item(item: PeerOp | str) -> None:

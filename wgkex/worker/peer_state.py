@@ -27,6 +27,7 @@ class PeerMutationCoordinator:
         self._provisioned_at: OrderedDict[str, float] = OrderedDict()
         self._pending_parker_routes: OrderedDict[str, None] = OrderedDict()
         self._state_lock = threading.Lock()
+        self._removals = 0
         self._started_at = clock()
 
     @contextmanager
@@ -97,10 +98,22 @@ class PeerMutationCoordinator:
             self._provisioned_at.pop(public_key, None)
             return now - self._started_at < grace_seconds
 
-    def forget(self, public_key: str) -> None:
-        """Forget state for a peer after it has been removed."""
+    def forget(self, public_key: str) -> int:
+        """Forget state for a peer after it has been removed.
+
+        Returns:
+            The removal generation, which every call increases by one.
+        """
         with self._state_lock:
             self._provisioned_at.pop(public_key, None)
+            self._removals += 1
+            return self._removals
+
+    @property
+    def removals(self) -> int:
+        """The number of removed peers (see forget)."""
+        with self._state_lock:
+            return self._removals
 
     def record_pending_parker_route(self, prefix: str) -> None:
         """Remember an old Parker route that still needs deletion."""

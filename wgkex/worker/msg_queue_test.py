@@ -131,13 +131,13 @@ class ParkerProcessBatchTest(unittest.TestCase):
         patcher = mock.patch.object(msg_queue, "q", self.q)
         patcher.start()
         self.addCleanup(patcher.stop)
-        prefixes = mock.patch.object(
-            msg_queue, "get_parker_prefixes_for_peer", return_value=[]
+        dump = mock.patch.object(
+            msg_queue, "parker_peer_index", side_effect=lambda *_: _index()
         )
-        prefixes.start()
-        self.addCleanup(prefixes.stop)
+        dump.start()
+        self.addCleanup(dump.stop)
 
-    @mock.patch.object(msg_queue, "link_handler")
+    @mock.patch.object(msg_queue, "parker_link_handler")
     def test_bad_item_does_not_stop_processing_or_break_accounting(self, link_handler):
         self.q.put("{malformed")
         self.q.put("[]")
@@ -170,10 +170,8 @@ class ParkerProcessBatchTest(unittest.TestCase):
         self.assertEqual(link_handler.call_count, 2)
         self.assertEqual(link_handler.call_args.args[0].public_key, "second-key")
 
-    @mock.patch.object(msg_queue, "parker_prefix_owned_by_other_peer")
     @mock.patch.object(msg_queue, "parker_link_handler")
-    def test_parker_removal_is_counted_as_remove(self, parker_link_handler, owned):
-        owned.return_value = False
+    def test_parker_removal_is_counted_as_remove(self, parker_link_handler):
         before = _peer_ops("remove", "ok")
         self.q.put(
             json.dumps({"PublicKey": "key", "Range6": "2001:db8::/63", "Remove": True})
@@ -183,41 +181,112 @@ class ParkerProcessBatchTest(unittest.TestCase):
         parker_link_handler.assert_called_once()
 
 
+def _index(*peers):
+    """Returns a ParkerPeerIndex of (public key, prefix, keepalive) tuples."""
+    index = netlink.ParkerPeerIndex()
+    for public_key, prefix, keepalive in peers:
+        index.peers[public_key] = netlink.ParkerPeer(
+            frozenset({prefix}), frozenset({prefix}), keepalive
+        )
+        index.owners.setdefault(prefix, set()).add(public_key)
+    return index
+
+
+def _update(public_key="key", range6="2001:db8::/63", **fields):
+    return json.dumps({"PublicKey": public_key, "Range6": range6, **fields})
+
+
 class ParkerProcessItemTest(unittest.TestCase):
     def setUp(self):
-        prefixes = mock.patch.object(
-            msg_queue, "get_parker_prefixes_for_peer", return_value=[]
-        )
-        self.get_prefixes = prefixes.start()
-        self.addCleanup(prefixes.stop)
+        self.dumps = []
+        self.index = _index()
+
+        def dump(wg_interface, prefix_length):
+            self.dumps.append((wg_interface, prefix_length))
+            return self.index
+
+        patcher = mock.patch.object(msg_queue, "parker_peer_index", side_effect=dump)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.clock = MutableClock()
+        self.coordinator = PeerMutationCoordinator(clock=self.clock)
+        self.options = self._options(self.coordinator)
 
     def _options(self, coordinator):
         return msg_queue.ParkerOptions(
-            prefix_length=63, initial_handshake_grace=600, coordinator=coordinator
+            prefix_length=63,
+            initial_handshake_grace=600,
+            coordinator=coordinator,
+            peer_cache=msg_queue.ParkerPeerCache(max_age=30, clock=self.clock),
         )
 
-    @mock.patch.object(msg_queue, "link_handler")
+    @mock.patch.object(msg_queue, "parker_link_handler")
     def test_accepted_updates_refresh_provisioning_state(self, link_handler):
-        coordinator = PeerMutationCoordinator(clock=MutableClock())
-        msg_queue.process_parker_item(
-            json.dumps(
-                {"PublicKey": "key", "Range6": "2001:db8::/63", "Keepalive": 25}
-            ),
-            self._options(coordinator),
-        )
-        self.assertTrue(coordinator.recently_provisioned("key", 600))
+        msg_queue.process_parker_item(_update(Keepalive=25), self.options)
+        self.assertTrue(self.coordinator.recently_provisioned("key", 600))
         link_handler.assert_called_once()
         self.assertEqual(link_handler.call_args.args[0].keepalive, 25)
+        self.assertEqual(link_handler.call_args.kwargs, {"update_peer": True})
 
-    @mock.patch.object(msg_queue, "link_handler")
+    @mock.patch.object(msg_queue, "parker_link_handler")
+    def test_unchanged_peer_is_not_updated_and_dump_is_reused(self, link_handler):
+        self.index = _index(("key", "2001:db8::/63", 25))
+        for keepalive in (None, 25):
+            msg_queue.process_parker_item(_update(Keepalive=keepalive), self.options)
+            self.assertEqual(link_handler.call_args.kwargs, {"update_peer": False})
+        self.assertTrue(self.coordinator.recently_provisioned("key", 600))
+        # Own updates are applied to the dump.
+        msg_queue.process_parker_item(_update("new"), self.options)
+        msg_queue.process_parker_item(_update("new"), self.options)
+        self.assertEqual(link_handler.call_args.kwargs, {"update_peer": False})
+        self.assertEqual(len(self.dumps), 1)
+
+        # A changed keepalive or prefix updates the peer.
+        msg_queue.process_parker_item(_update(Keepalive=10), self.options)
+        self.assertEqual(link_handler.call_args.kwargs, {"update_peer": True})
+        msg_queue.process_parker_item(_update(range6="2001:db8:2::/63"), self.options)
+        self.assertEqual(link_handler.call_args.kwargs, {"update_peer": True})
+        self.assertEqual(
+            link_handler.call_args.args[0].previous_ranges6, ("2001:db8::/63",)
+        )
+
+        # The dump expires.
+        self.clock.now += 30
+        msg_queue.process_parker_item(_update(), self.options)
+        self.assertEqual(len(self.dumps), 2)
+
+    @mock.patch.object(msg_queue, "parker_link_handler")
+    def test_peer_removed_by_cleanup_is_added_again(self, link_handler):
+        self.index = _index(("key", "2001:db8::/63", None))
+        msg_queue.process_parker_item(_update(), self.options)
+        self.assertEqual(link_handler.call_args.kwargs, {"update_peer": False})
+
+        # The stale peer cleanup removes the peer.
+        self.index = _index()
+        self.coordinator.forget("key")
+        msg_queue.process_parker_item(_update(), self.options)
+        self.assertEqual(link_handler.call_args.kwargs, {"update_peer": True})
+        self.assertEqual(len(self.dumps), 2)
+
+    @mock.patch.object(msg_queue, "parker_link_handler")
+    def test_failed_update_drops_dump(self, link_handler):
+        self.index = _index(("key", "2001:db8::/63", None))
+        link_handler.side_effect = RuntimeError("netlink failed")
+        with self.assertRaises(RuntimeError):
+            msg_queue.process_parker_item(_update(), self.options)
+        link_handler.side_effect = None
+        msg_queue.process_parker_item(_update(), self.options)
+        self.assertEqual(len(self.dumps), 2)
+
+    @mock.patch.object(msg_queue, "parker_link_handler")
     def test_parker_update_carries_and_locks_previous_prefixes(self, link_handler):
-        self.get_prefixes.return_value = ["2001:db8:1::/63"]
+        self.index = _index(("key", "2001:db8:1::/63", None))
         coordinator = mock.MagicMock()
+        coordinator.removals = 0
         coordinator.peer_lock.return_value.__enter__.return_value = None
 
         msg_queue.process_parker_item(
-            json.dumps({"PublicKey": "key", "Range6": "2001:db8:2::/63"}),
-            self._options(coordinator),
+            _update(range6="2001:db8:2::/63"), self._options(coordinator)
         )
 
         client = link_handler.call_args.args[0]
@@ -226,35 +295,30 @@ class ParkerProcessItemTest(unittest.TestCase):
             "key", ["2001:db8:2::/63", "2001:db8:1::/63"]
         )
 
-    @mock.patch.object(
-        msg_queue, "parker_prefix_owned_by_other_peer", side_effect=[False, True]
-    )
     @mock.patch.object(msg_queue, "parker_link_handler")
-    def test_parker_remove_message_removes_peer_and_forgets(
-        self, parker_link_handler, owned
-    ):
-        coordinator = mock.MagicMock()
-        coordinator.peer_lock.return_value.__enter__.return_value = None
-        item = json.dumps(
-            {"PublicKey": "key", "Range6": "2001:db8::/63", "Remove": True}
-        )
+    def test_parker_remove_message_removes_peer_and_forgets(self, parker_link_handler):
+        self.index = _index(("key", "2001:db8::/63", None))
+        item = _update(Remove=True)
 
-        msg_queue.process_parker_item(item, self._options(coordinator))
+        msg_queue.process_parker_item(item, self.options)
 
         client = parker_link_handler.call_args.args[0]
         self.assertTrue(client.remove)
         parker_link_handler.assert_called_once_with(client, preserve_parker_route=False)
-        coordinator.record_provisioned.assert_not_called()
-        coordinator.forget.assert_called_once_with("key")
+        self.assertFalse(self.coordinator.recently_provisioned("key", 600))
+        # The own removal does not cause another dump.
+        msg_queue.process_parker_item(_update(), self.options)
+        self.assertEqual(parker_link_handler.call_args.kwargs, {"update_peer": True})
+        self.assertEqual(len(self.dumps), 1)
 
         # A prefix that has moved to another peer must be preserved.
-        msg_queue.process_parker_item(item, self._options(coordinator))
+        self.index.set_peer("other", "2001:db8::/63", None)
+        msg_queue.process_parker_item(item, self.options)
         self.assertEqual(
             parker_link_handler.call_args.kwargs, {"preserve_parker_route": True}
         )
-        owned.assert_called_with("wg-nodes", "2001:db8::/63", "key", 63)
 
-    @mock.patch.object(msg_queue, "link_handler")
+    @mock.patch.object(msg_queue, "parker_link_handler")
     def test_malformed_queue_items_are_rejected(self, link_handler):
         for item in (
             "[]",
@@ -268,7 +332,7 @@ class ParkerProcessItemTest(unittest.TestCase):
                 )
         link_handler.assert_not_called()
 
-    @mock.patch.object(msg_queue, "link_handler")
+    @mock.patch.object(msg_queue, "parker_link_handler")
     def test_failed_old_route_is_queued_for_cleanup(self, link_handler):
         client = netlink.ParkerWireGuardClient("key", "2001:db8:2::/63", False)
         link_handler.side_effect = netlink.PeerMutationError(
@@ -297,13 +361,15 @@ class ParkerProcessItemTest(unittest.TestCase):
         cleanup_results = []
         stale = netlink.StaleWireGuardPeer("key", "2001:db8::/63", "stale_handshake")
 
-        def update_peer(_):
+        def update_peer(*_, **__):
             update_entered.set()
             release_update.wait(timeout=1)
             return {}
 
         with (
-            mock.patch.object(msg_queue, "link_handler", side_effect=update_peer),
+            mock.patch.object(
+                msg_queue, "parker_link_handler", side_effect=update_peer
+            ),
             mock.patch.object(netlink, "find_stale_parker_peers", return_value=[stale]),
             mock.patch.object(netlink, "parker_link_handler") as delete_peer,
         ):
