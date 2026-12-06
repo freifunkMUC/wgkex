@@ -56,7 +56,7 @@ class RateLimiter:
         per_client_period: float,
         global_requests: int,
         global_period: float,
-        ipv6_prefix_length: int = 64,
+        ipv6_prefix_length: int = 56,
         max_clients: int = 100000,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:

@@ -5,7 +5,7 @@ import re
 
 from wgkex.config import config
 
-WG_PUBKEY_PATTERN = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$")
+WG_PUBKEY_PATTERN = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=\Z")
 
 
 def mac2eui64(mac: str, prefix=None) -> str:
@@ -72,6 +72,6 @@ def is_valid_wg_pubkey(pubkey: str) -> str:
         The public key.
     """
     # TODO(ruairi): Refactor to return bool.
-    if WG_PUBKEY_PATTERN.match(pubkey) is None:
+    if pubkey is None or WG_PUBKEY_PATTERN.fullmatch(pubkey) is None:
         raise ValueError(f"Not a valid Wireguard public key: {pubkey}.")
     return pubkey

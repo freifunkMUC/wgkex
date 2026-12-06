@@ -41,6 +41,11 @@ class RateLimiterTest(unittest.TestCase):
         self.assertFalse(rl.allow("192.0.2.1")[0])
 
     def test_ipv6_prefix_aggregation(self):
+        rl = self.limiter(per_client_requests=1)
+        self.assertEqual(rl.client_id("2001:db8:1:2::1"), "2001:db8:1::/56")
+        self.assertTrue(rl.allow("2001:db8:1:2::1")[0])
+        self.assertFalse(rl.allow("2001:db8:1:ff::1")[0])
+        self.assertTrue(rl.allow("2001:db8:2::1")[0])
         rl = self.limiter(per_client_requests=1, ipv6_prefix_length=64)
         self.assertTrue(rl.allow("2001:db8:1:2::1")[0])
         self.assertFalse(rl.allow("2001:db8:1:2::ffff")[0])
