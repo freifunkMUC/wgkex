@@ -140,7 +140,7 @@ before exiting. If it is killed, its MQTT last will does the same.
 ## Rate limiting and key lists
 
 Both key exchange endpoints are rate limited per client address and globally (`rate_limit`, defaults: 30 requests per
-60 s per client, 6000 requests per 60 s globally, IPv6 clients grouped per `ipv6_prefix_length` = /64, at most
+60 s per client, 6000 requests per 60 s globally, IPv6 clients grouped per `ipv6_prefix_length` = /56, at most
 `max_tracked_clients` = 100000 tracked clients; `0` disables a limit).
 
 > [!IMPORTANT]

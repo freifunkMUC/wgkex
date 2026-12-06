@@ -101,6 +101,10 @@ class KeyExchange:
         return cls(public_key=public_key, domain=domain, location=location)
 
 
+# Largest accepted request body in bytes. Legitimate requests are well below 1 KiB.
+MAX_REQUEST_BYTES = 16 * 1024
+
+
 def _fetch_app_config() -> Flask_app:
     """Creates the Flask app from configuration.
 
@@ -108,6 +112,7 @@ def _fetch_app_config() -> Flask_app:
         A created Flask app.
     """
     app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
     mqtt_cfg = config.get_config().mqtt
     app.config["MQTT_BROKER_URL"] = mqtt_cfg.broker_url
     app.config["MQTT_BROKER_PORT"] = mqtt_cfg.broker_port
@@ -317,6 +322,15 @@ def _client_address() -> str | None:
 
 def _client_log_suffix(address: str | None) -> str:
     return f", Client: {address}" if config.get_config().broker.log_client_ip else ""
+
+
+@app.before_request
+def _reject_oversized_request() -> tuple[dict, int] | None:
+    """Rejects requests with a large declared body before anything parses it."""
+    if (request.content_length or 0) > MAX_REQUEST_BYTES:
+        KEY_EXCHANGE_REQUESTS.labels("all", "invalid").inc()
+        return {"error": {"message": "Request too large"}}, 413
+    return None
 
 
 def _is_rate_limited(api: str, key: str, address: str | None) -> bool:
@@ -1080,7 +1094,7 @@ def wg_api_v3_switch() -> tuple[Response | dict, int]:
     Replies: 200 {"Message": "OK", "site", "pgw", "hold"} when the switch is
     stored; 409 when the node must try again later (no fresh handshake yet, or
     the pgw drains); 400 for an invalid query; 500 when the switch could not be
-    stored (try again).
+    stored and 503 when rate limited like /config (try again).
     """
     parker_cfg = config.get_config().parker
     if not parker_cfg.enabled or not parker_cfg.sites:
@@ -1108,6 +1122,10 @@ def wg_api_v3_switch() -> tuple[Response | dict, int]:
         or time.monotonic() - reported[1] > _handshake_max_age()
     ):
         return {"error": {"message": "No fresh handshake on this pgw yet"}}, 409
+
+    # 503, not 429: nodes give up on 4xx other than 409 and retry on 5xx
+    if _is_rate_limited("v3", pubkey, _client_address()):
+        return {"error": {"message": "Too many requests, please try again later"}}, 503
 
     logger.info("Switch of %s to %s in site %s", pubkey, pgw, site)
     try:
@@ -1570,7 +1588,13 @@ def _serve(host: str | None, port: int | None) -> None:
     waitress removes X-Forwarded-For when it has no trusted proxy. Keep the header:
     client_address() decides with broker.trusted_proxies if it trusts it.
     """
-    serve(app, host=host, port=port, clear_untrusted_proxy_headers=False)
+    serve(
+        app,
+        host=host,
+        port=port,
+        clear_untrusted_proxy_headers=False,
+        max_request_body_size=MAX_REQUEST_BYTES,
+    )
 
 
 if __name__ == "__main__":

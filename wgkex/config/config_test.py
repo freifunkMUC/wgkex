@@ -156,6 +156,7 @@ class TestConfig(unittest.TestCase):
     def test_phase_f_defaults_and_parsing(self):
         cfg = config.Config.from_dict(yaml.safe_load(_VALID_CFG))
         self.assertEqual(cfg.rate_limit, config.RateLimit())
+        self.assertEqual(cfg.rate_limit.ipv6_prefix_length, 56)
         self.assertEqual(cfg.key_lists, config.KeyLists())
         self.assertFalse(cfg.load_balancing.share_pending_assignments)
         cfg = config.Config.from_dict(
