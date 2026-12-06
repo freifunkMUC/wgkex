@@ -69,7 +69,13 @@ class PeerMutationCoordinatorTest(unittest.TestCase):
         entered.wait(timeout=1)
         waiter.start()
         self.assertFalse(same_peer_entered.wait(timeout=0.05))
-        with coordinator.peer_lock("other-peer"):
+        # str hash() is random per process: use a key in another lock stripe
+        other_peer = next(
+            key
+            for key in (f"other-peer-{i}" for i in range(1000))
+            if hash(f"peer:{key}") % 257 != hash("peer:peer") % 257
+        )
+        with coordinator.peer_lock(other_peer):
             pass
         release.set()
         holder.join(timeout=1)
