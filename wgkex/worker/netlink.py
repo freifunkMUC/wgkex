@@ -474,13 +474,17 @@ def _run_operation(
 
 
 def parker_link_handler(
-    client: ParkerWireGuardClient, *, preserve_parker_route: bool = False
+    client: ParkerWireGuardClient,
+    *,
+    preserve_parker_route: bool = False,
+    update_peer: bool = True,
 ) -> dict[str, OperationOutcome]:
     """Updates the WireGuard peer and prefix route of a Parker peer.
 
     On removal, the route is removed before the peer (so the peer stays discoverable for a retry),
     unless preserve_parker_route is set because another peer owns the prefix. On update, routes
-    of previous prefixes of the peer are removed after the new state is installed.
+    of previous prefixes of the peer are removed after the new state is installed. Clear
+    update_peer if the WireGuard peer is already up to date.
 
     Returns:
         The outcome of each operation.
@@ -502,7 +506,10 @@ def parker_link_handler(
             _run_operation("route", client, route_handler, operations)
         _run_operation("wireguard", client, update_wireguard_peer, operations)
         return operations
-    _run_operation("wireguard", client, update_wireguard_peer, operations)
+    if update_peer:
+        _run_operation("wireguard", client, update_wireguard_peer, operations)
+    else:
+        operations["wireguard"] = OperationOutcome(status="unchanged")
     if parker_routes_gated:
         operations["route"] = OperationOutcome(status="gated")
     else:
@@ -665,22 +672,28 @@ def _last_handshake_seconds(peer: Any) -> int | None:
     return seconds
 
 
-def _peer_prefixes(peer: Any, prefix_length: int) -> set[str]:
+def _peer_networks(peer: Any) -> list:
     allowed_ips = peer.get_attr("WGPEER_A_ALLOWEDIPS")
     if not isinstance(allowed_ips, (list, tuple)):
-        return set()
-    prefixes = set()
+        return []
+    networks = []
     for allowed_ip in allowed_ips:
         address = allowed_ip.get("addr") if isinstance(allowed_ip, dict) else None
         if not isinstance(address, str):
             continue
         try:
-            network = ipaddress.ip_network(address, strict=False)
+            networks.append(ipaddress.ip_network(address, strict=False))
         except ValueError:
             continue
-        if network.version == 6 and network.prefixlen == prefix_length:
-            prefixes.add(str(network))
-    return prefixes
+    return networks
+
+
+def _peer_prefixes(peer: Any, prefix_length: int) -> set[str]:
+    return {
+        str(network)
+        for network in _peer_networks(peer)
+        if network.version == 6 and network.prefixlen == prefix_length
+    }
 
 
 def _parker_prefix(peer: Any, prefix_length: int) -> str:
@@ -716,19 +729,91 @@ def parker_prefix_owned_by_other_peer(
     return False
 
 
-def get_parker_prefixes_for_peer(
-    wg_interface: str, public_key: str, prefix_length: int
-) -> list[str]:
-    """Returns all Parker prefixes currently assigned to a peer."""
-    prefixes: set[str] = set()
+@dataclass(frozen=True)
+class ParkerPeer:
+    """The WireGuard state of one Parker peer."""
+
+    allowed_ips: frozenset[str]
+    prefixes: frozenset[str]
+    keepalive: int | None
+
+
+class ParkerPeerIndex:
+    """The Parker peers of an interface from one WireGuard dump.
+
+    Attributes:
+        peers: Public key -> peer state.
+        owners: Parker prefix -> public keys of the peers with this prefix. None is a peer with an
+            invalid public key.
+    """
+
+    def __init__(self) -> None:
+        self.peers: dict[str, ParkerPeer] = {}
+        self.owners: dict[str, set[str | None]] = {}
+
+    def prefixes(self, public_key: str) -> tuple[str, ...]:
+        peer = self.peers.get(public_key)
+        return tuple(sorted(peer.prefixes)) if peer else ()
+
+    def owned_by_other_peer(self, prefix: str, public_key: str) -> bool:
+        return any(owner != public_key for owner in self.owners.get(prefix, ()))
+
+    def set_peer(self, public_key: str, range6: str, keepalive: int | None) -> None:
+        """Records a peer update with replace_allowed_ips (see update_wireguard_peer)."""
+        self.remove_peer(public_key)
+        # The kernel moves an allowed IP from its old peer to the updated peer.
+        for owner in self.owners.pop(range6, set()):
+            peer = self.peers.get(owner) if owner is not None else None
+            if peer is not None:
+                self.peers[owner] = ParkerPeer(
+                    peer.allowed_ips - {range6},
+                    peer.prefixes - {range6},
+                    peer.keepalive,
+                )
+        self.peers[public_key] = ParkerPeer(
+            frozenset({range6}), frozenset({range6}), keepalive
+        )
+        self.owners[range6] = {public_key}
+
+    def remove_peer(self, public_key: str) -> None:
+        peer = self.peers.pop(public_key, None)
+        if peer is None:
+            return
+        for prefix in peer.prefixes:
+            owners = self.owners.get(prefix, set())
+            owners.discard(public_key)
+            if not owners:
+                self.owners.pop(prefix, None)
+
+
+def parker_peer_index(wg_interface: str, prefix_length: int) -> ParkerPeerIndex:
+    """Returns the Parker peers of an interface. Malformed peers are skipped."""
+    index = ParkerPeerIndex()
     for peer in _all_peers(wg_interface):
         try:
-            if _peer_public_key(peer) != public_key:
-                continue
-            prefixes |= _peer_prefixes(peer, prefix_length)
-        except (UnicodeDecodeError, ValueError, AttributeError):
+            networks = _peer_networks(peer)
+        except AttributeError:
             continue
-    return sorted(prefixes)
+        prefixes = frozenset(
+            str(network)
+            for network in networks
+            if network.version == 6 and network.prefixlen == prefix_length
+        )
+        public_key: str | None
+        try:
+            public_key = _peer_public_key(peer)
+            keepalive = peer.get_attr("WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL")
+        except (UnicodeDecodeError, ValueError, AttributeError):
+            public_key = None
+        for prefix in prefixes:
+            index.owners.setdefault(prefix, set()).add(public_key)
+        if public_key is not None:
+            index.peers[public_key] = ParkerPeer(
+                frozenset(str(network) for network in networks),
+                prefixes,
+                keepalive if isinstance(keepalive, int) else None,
+            )
+    return index
 
 
 def retry_pending_parker_routes(

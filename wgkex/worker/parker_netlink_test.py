@@ -303,7 +303,8 @@ class ParkerNetlinkTest(unittest.TestCase):
             )
         )
 
-    def test_current_parker_prefixes_are_discovered_for_update(self):
+    def test_parker_peer_index(self):
+        bad_key = _peer(None, 1, [{"addr": "2001:db8:30::/63"}])
         self.wg.info.return_value = [
             _message(
                 [
@@ -311,18 +312,37 @@ class ParkerNetlinkTest(unittest.TestCase):
                     _peer(
                         "key",
                         1,
-                        [
-                            {"addr": "fe80::1/128"},
-                            {"addr": "2001:db8:20::1/63"},
-                        ],
+                        [{"addr": "fe80::1/128"}, {"addr": "2001:db8:20::1/63"}],
                     ),
+                    bad_key,
                 ]
             )
         ]
+        index = netlink.parker_peer_index("wg-nodes", 63)
+        self.assertEqual(index.prefixes("key"), ("2001:db8:20::/63",))
         self.assertEqual(
-            netlink.get_parker_prefixes_for_peer("wg-nodes", "key", 63),
-            ["2001:db8:20::/63"],
+            index.peers["key"].allowed_ips, {"fe80::1/128", "2001:db8:20::/63"}
         )
+        self.assertTrue(index.owned_by_other_peer("2001:db8:10::/63", "key"))
+        self.assertFalse(index.owned_by_other_peer("2001:db8:20::/63", "key"))
+        # A peer with an invalid key is an ambiguous owner.
+        self.assertTrue(index.owned_by_other_peer("2001:db8:30::/63", "key"))
+
+        # replace_allowed_ips moves the prefix away from its old peer.
+        index.set_peer("key", "2001:db8:10::/63", 25)
+        self.assertEqual(index.prefixes("key"), ("2001:db8:10::/63",))
+        self.assertEqual(index.prefixes("other"), ())
+        self.assertFalse(index.owned_by_other_peer("2001:db8:20::/63", "x"))
+        index.remove_peer("key")
+        self.assertNotIn("key", index.peers)
+        self.assertFalse(index.owned_by_other_peer("2001:db8:10::/63", "x"))
+
+    def test_unchanged_peer_only_refreshes_route(self):
+        client = netlink.ParkerWireGuardClient("key", "2001:db8::/63", False)
+        outcomes = netlink.parker_link_handler(client, update_peer=False)
+        self.wg.set.assert_not_called()
+        self.ip.route.assert_called_once()
+        self.assertEqual(outcomes["wireguard"].status, "unchanged")
 
     def test_partial_failure_stops_before_peer_and_is_explicit(self):
         client = netlink.ParkerWireGuardClient("key", "2001:db8::/63", True)

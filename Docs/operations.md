@@ -127,6 +127,11 @@ before exiting. If it is killed, its MQTT last will does the same.
   its own data message. Give the worker MQTT user read access to `wireguard-worker/+/+/data`, otherwise the cleanup
   does not run.
 - **Queue:** queued key operations are picked up immediately (blocking queue, processed in batches of up to 256).
+- **Parker queue:** each node sends its peer every `retry_interval` (default 120 s) to all pgws of each site. A
+  WireGuard dump costs time per peer, so the worker reuses one dump of `wg-nodes` for up to 30 s and applies its own
+  changes to it. It dumps again after an error or after the stale peer cleanup removed a peer. When the peer already
+  has the same prefix and keepalive, the worker does not change the WireGuard peer. It only refreshes the grace and,
+  without the route gate, the route.
 - **Netlink:** each worker thread keeps its netlink sockets and interface indexes open instead of reconnecting per
   operation. Broken sockets are reopened and recreated interfaces looked up again automatically. WireGuard peers are
   still added one per netlink message, as pyroute2's `WireGuard.set()` accepts only a single peer.
