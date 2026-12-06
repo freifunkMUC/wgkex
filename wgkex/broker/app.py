@@ -21,7 +21,6 @@ from flask.app import Flask as Flask_app
 from flask_mqtt import Mqtt
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from waitress import serve
-from werkzeug.exceptions import RequestEntityTooLarge
 
 from wgkex.broker import observability
 from wgkex.broker.assignments import Assignment, AssignmentHistory
@@ -370,8 +369,6 @@ def wg_api_v1_key_exchange() -> tuple[Response | dict, int]:
     """
     try:
         data = KeyExchange.from_dict(request.get_json(force=True))
-    except RequestEntityTooLarge:
-        raise
     except Exception as ex:  # noqa: BLE001
         logger.error(
             "Exception occurred in /api/v1/wg/key/exchange: %s", ex, exc_info=True
@@ -410,8 +407,6 @@ def wg_api_v2_key_exchange() -> tuple[Response | dict, int]:
     """
     try:
         data = KeyExchange.from_dict(request.get_json(force=True))
-    except RequestEntityTooLarge:
-        raise
     except Exception as ex:  # noqa: BLE001
         logger.error(
             "Exception occurred in /api/v2/wg/key/exchange: %s", ex, exc_info=True
