@@ -136,6 +136,7 @@ py_test(
     deps = [
        "//wgkex/broker:signer",
        "//wgkex/config:config",
+       requirement("cryptography"),
     ],
     size="small",
 )
@@ -158,7 +159,7 @@ py_library(
     visibility = ["//visibility:public"],
     deps = [
        "//wgkex/config:config",
-       requirement("ecdsa")
+       requirement("cryptography")
     ],
 )
 

@@ -8,4 +8,4 @@ pynetbox~=7.6
 # Common
 prometheus-client~=0.26.0
 paho-mqtt~=2.2.0
-ecdsa~=0.19.1
+cryptography~=51.0.0
