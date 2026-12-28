@@ -828,6 +828,26 @@ def _online_pgws(site: str) -> list[str]:
     ]
 
 
+def _primary_pgws(site: str) -> list[str]:
+    """The pgws which make a site eligible as primary site.
+
+    The status alone can be stale: there is no last will when a gateway goes
+    offline together with its MQTT node. So a pgw also needs recent metrics,
+    unless no pgw of any site has them (then the broker itself gets no updates).
+    """
+
+    def reporting(name: str) -> list[str]:
+        return [
+            worker
+            for worker in _online_pgws(name)
+            if parker_worker_metrics.is_online(worker, "parker")
+        ]
+
+    if any(reporting(name) for name in config.get_config().parker.sites):
+        return reporting(site)
+    return _online_pgws(site)
+
+
 def _select_primary_site(
     pubkey: str, preferred: str | None
 ) -> tuple[str | None, str, str]:
@@ -869,7 +889,7 @@ def _select_primary_site(
 
     def lowest_load(exclude: str | None) -> str:
         others = [name for name in sites if name != exclude]
-        online = [name for name in others if _online_pgws(name)]
+        online = [name for name in others if _primary_pgws(name)]
         candidates = (
             [name for name in online if has_capacity(name, True)]
             or online
@@ -884,12 +904,12 @@ def _select_primary_site(
     if (
         preferred in sites
         and preferred != stored
-        and _online_pgws(preferred)
+        and _primary_pgws(preferred)
         and has_capacity(preferred, True)
     ):
         return stored, preferred, preferred
     if stored is not None and has_capacity(stored, False):
-        if _online_pgws(stored):
+        if _primary_pgws(stored):
             return stored, stored, stored
         return stored, stored, lowest_load(stored)
     target = lowest_load(stored)

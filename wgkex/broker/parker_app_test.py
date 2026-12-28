@@ -859,7 +859,7 @@ class TestBrokerApp(unittest.TestCase):
             self.broker_app.parker_worker_metrics.set_offline(name)
         return site_ipams
 
-    def _multisite_exchange(self, query, cfg=None, best=(), **ipam_args):
+    def _multisite_exchange(self, query, cfg=None, best=(), stale=(), **ipam_args):
         cfg = cfg or _multisite_config()
         site_ipams = self._site_ipams(**ipam_args)
         with (
@@ -876,6 +876,9 @@ class TestBrokerApp(unittest.TestCase):
                 self.broker_app.parker_worker_metrics.update(
                     name, "parker", "connected_peers", 0 if name in best else 5
                 )
+            for name in stale:
+                metrics = self.broker_app.parker_worker_metrics.data[name]
+                metrics.updated_at["parker"] -= 1000
             response = self.broker_app.app.test_client().get(
                 "/config",
                 query_string={"pubkey": _PUBLIC_KEY, "nonce": "n", **query},
@@ -949,6 +952,40 @@ class TestBrokerApp(unittest.TestCase):
         site_ipams["vie"].update_prefix.assert_called_once_with(
             _PUBLIC_KEY, False, True, ["vie1"], primary=False
         )
+
+    def test_multisite_stale_site_is_not_primary(self):
+        # No last will arrived: the status of muc is still online.
+        for stored in ("muc", None):
+            with self.subTest(stored=stored):
+                payload, _, site_ipams = self._multisite_exchange(
+                    {},
+                    stored=stored,
+                    stale=("muc1", "muc2"),
+                    counts={"muc": 1, "vie": 9},
+                )
+
+                self.assertEqual(payload["primary_site"], "vie")
+                # The tunnels to both sites stay, the node probes them itself.
+                self.assertEqual(sorted(payload["sites"]), ["muc", "vie"])
+                # A stored primary site is not overwritten.
+                self.assertEqual(
+                    site_ipams["muc"].update_prefix.call_args.kwargs["primary"],
+                    stored == "muc",
+                )
+
+    def test_multisite_stored_site_stays_if_no_pgw_reports(self):
+        payload, _, _ = self._multisite_exchange(
+            {}, stored="muc", stale=("muc1", "muc2", "vie1")
+        )
+
+        self.assertEqual(payload["primary_site"], "muc")
+
+    def test_multisite_stale_preferred_site_does_not_move_node(self):
+        payload, _, _ = self._multisite_exchange(
+            {"preferred_site": "vie"}, best=("muc1",), stored="muc", stale=("vie1",)
+        )
+
+        self.assertEqual(payload["primary_site"], "muc")
 
     def test_multisite_preferred_site_moves_node(self):
         payload, published, site_ipams = self._multisite_exchange(
