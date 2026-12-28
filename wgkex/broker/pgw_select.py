@@ -66,6 +66,7 @@ class PgwSelector:
         handshake_pgw: str | None,
         stored_pgw: str | None,
         standby: bool,
+        load_moves: bool = True,
     ) -> Selection | None:
         """Selects the pgw of a node in a site.
 
@@ -76,6 +77,8 @@ class PgwSelector:
                 (within the route gate handshake_max_age), if any.
             stored_pgw: The preferred pgw of the site that is stored for the node.
             standby: True if the site is not the primary site of the node.
+            load_moves: False pauses the load moves, for example while a pgw of the
+                site is offline only for a short time.
 
         Returns:
             The selection, None if no pgw is healthy.
@@ -100,7 +103,11 @@ class PgwSelector:
                 )
 
             # A fresh handshake means the node connected to its pgw just now, so do not move it.
-            if reason == "handshake" or current not in state.overloaded_since:
+            if (
+                reason == "handshake"
+                or not load_moves
+                or current not in state.overloaded_since
+            ):
                 return Selection(current, reason)
             target = self._least_loaded(loads)
             if target == current or loads[target][0] >= loads[target][1]:

@@ -98,6 +98,14 @@ class PgwSelectorTest(unittest.TestCase):
             "rebalance",
         )
 
+    def test_no_rebalance_while_load_moves_are_paused(self):
+        sel, _ = _selector()
+        for load_moves, reason in ((False, "stored"), (True, "rebalance")):
+            selection = sel.select(
+                "vie01", _OVERLOADED, None, "pgw03", True, load_moves=load_moves
+            )
+            self.assertEqual(selection.reason, reason)
+
     def test_no_rebalance_after_fresh_handshake(self):
         sel, _ = _selector()
         self.assertEqual(

@@ -85,7 +85,9 @@ def _parker_config() -> config.Config:
     )
 
 
-def _multisite_config(vie_capacity=None, vie_weight=1) -> config.Config:
+def _multisite_config(
+    vie_capacity=None, vie_weight=1, offline_grace=0
+) -> config.Config:
     cfg = _parker_config()
     cfg.parker = config.Parker.from_dict(
         {
@@ -106,6 +108,7 @@ def _multisite_config(vie_capacity=None, vie_weight=1) -> config.Config:
                     "weight": vie_weight,
                 },
             },
+            "pgw_selection": {"offline_grace": offline_grace},
         }
     )
     cfg.workers = config.Workers.from_dict(
@@ -1148,6 +1151,268 @@ class TestBrokerApp(unittest.TestCase):
                 site_ipams["muc"].update_prefix.assert_called_once_with(
                     _PUBLIC_KEY, False, True, ["muc1"], primary=True
                 )
+
+    def _status(self, worker, status):
+        self.broker_app.handle_mqtt_message_parker_status(
+            None,
+            None,
+            _message(f"parker/wireguard-worker/{worker}/status", b"%d" % status),
+        )
+
+    def _peers(self, worker, peers):
+        self.broker_app.handle_mqtt_message_parker_metrics(
+            None,
+            None,
+            _message(
+                f"parker/wireguard-metrics/{worker}/connected_peers", b"%d" % peers
+            ),
+        )
+
+    def _at(self, seconds):
+        """Sets the clock of the worker metrics to seconds after now."""
+        now = self.broker_app.time.monotonic()
+        return mock.patch.object(
+            self.broker_app.parker_worker_metrics, "clock", lambda: now + seconds
+        )
+
+    def _start_pgws(self, **peers):
+        self._site_ipams()  # announces all pgws
+        for worker in ("muc1", "muc2", "vie1"):
+            self._peers(worker, peers.get(worker, 5))
+
+    def _grace_exchange(self, stored, primary="muc", query=None, grace=180):
+        """One /config call of a node.
+
+        Arguments:
+            stored: site -> stored pgw.
+        Returns:
+            The status, the primary site, site -> pgws (* marks the preferred one) and the
+            pgws that got a removal of the peer.
+        """
+        cfg = _multisite_config(offline_grace=grace)
+        site_ipams = self._mock_ipams(stored, primary)
+        with (
+            mock.patch.object(self.broker_app.config, "get_config", return_value=cfg),
+            mock.patch.object(self.broker_app, "ipam", None),
+            mock.patch.object(self.broker_app, "site_ipams", site_ipams),
+            mock.patch.object(self.broker_app, "mqtt") as mqtt,
+            mock.patch.object(self.broker_app, "sign_response", return_value=b"sig"),
+        ):
+            response = self.broker_app.app.test_client().get(
+                "/config",
+                query_string={"pubkey": _PUBLIC_KEY, "nonce": "n", **(query or {})},
+            )
+        if response.status_code != 200:
+            return response.status_code, None, {}, []
+        payload = json.loads(response.data.split(b"\n", 1)[0])
+        pgws = {
+            site: [("*" if p["preferred"] else "") + p["name"] for p in data["pgws"]]
+            for site, data in payload["sites"].items()
+        }
+        removed = [
+            call.args[0].rsplit("/", 1)[1]
+            for call in mqtt.publish.call_args_list
+            if json.loads(call.args[1]).get("Remove")
+        ]
+        return 200, payload["primary_site"], pgws, removed
+
+    def _mock_ipams(self, stored, primary):
+        site_ipams = {}
+        for site, net in (("muc", "2001:db8:10::/63"), ("vie", "2001:db8:20::/63")):
+            site_ipams[site] = mock.MagicMock()
+            site_ipams[site].get_or_allocate_prefix.return_value = (
+                None,
+                ipaddress.IPv6Network(net),
+                [stored[site]] if site in stored else [],
+            )
+            site_ipams[site].is_primary.return_value = site == primary
+            site_ipams[site].count_primary.return_value = 1
+        return site_ipams
+
+    def test_offline_grace_keeps_stored_pgw(self):
+        self._start_pgws(muc2=0)
+        self._status("muc1", 0)
+        kept = self.broker_app.PGW_SELECTIONS.labels("muc", "offline_grace")
+        before = kept._value.get()
+        with self.assertLogs(level="INFO") as logs:
+            self.assertEqual(
+                self._grace_exchange({"muc": "muc1", "vie": "vie1"}),
+                (200, "muc", {"muc": ["*muc1", "muc2"], "vie": ["*vie1"]}, []),
+            )
+        self.assertIn(
+            f"Keep {_PUBLIC_KEY} on offline pgw muc1 in site muc (offline_grace)",
+            "\n".join(logs.output),
+        )
+        self.assertEqual(kept._value.get(), before + 1)
+
+        for grace, age, expected in (
+            (180, 170, ["*muc1", "muc2"]),
+            (180, 181, ["*muc2"]),
+            # Stale metrics of the offline pgw do not end the grace.
+            (600, 590, ["*muc1", "muc2"]),
+            (0, 0, ["*muc2"]),
+        ):
+            with self.subTest(grace=grace, age=age), self._at(age):
+                self._peers("muc2", 0)
+                _, _, pgws, _ = self._grace_exchange({"muc": "muc1"}, grace=grace)
+                self.assertEqual(pgws["muc"], expected)
+
+    def test_offline_grace_not_for_other_nodes(self):
+        """New nodes and nodes of another pgw do not get the offline pgw."""
+        self._start_pgws(muc1=0, muc2=50)
+        self._status("muc1", 0)
+        for stored in ({}, {"muc": "muc2"}, {"muc": "removed"}):
+            with self.subTest(stored=stored):
+                _, _, pgws, _ = self._grace_exchange(stored)
+                self.assertEqual(pgws["muc"], ["*muc2"])
+
+    def test_offline_grace_handshake_and_switch_win(self):
+        self._start_pgws()
+        self._status("muc1", 0)
+        # The node moved by itself and the broker got the handshake event.
+        self._handshake(_multisite_config(), "muc2")
+        _, _, pgws, _ = self._grace_exchange({"muc": "muc1"})
+        self.assertEqual(pgws["muc"], ["*muc2"])
+        # Also when the offline pgw has a switch hold. This ends the hold.
+        hold_end = self.broker_app.time.monotonic() + 900
+        self.broker_app.switch_holds[("muc", _PUBLIC_KEY)] = ("muc1", hold_end)
+        _, _, pgws, _ = self._grace_exchange({"muc": "muc1"})
+        self.assertEqual(pgws["muc"], ["*muc2"])
+        self.assertEqual(self.broker_app.switch_holds, {})
+        # A reported switch wins, also without a handshake event on this broker.
+        self.broker_app.site_handshakes.clear()
+        self.broker_app.switch_holds[("muc", _PUBLIC_KEY)] = ("muc2", hold_end)
+        _, _, pgws, _ = self._grace_exchange({"muc": "muc1"})
+        self.assertEqual(pgws["muc"], ["*muc2"])
+
+    def test_offline_grace_keeps_switch_hold(self):
+        """A reported switch to a pgw that is now offline stays in force."""
+        self._start_pgws()
+        hold = ("muc2", self.broker_app.time.monotonic() + 900)
+        self.broker_app.switch_holds[("muc", _PUBLIC_KEY)] = hold
+        self._status("muc2", 0)
+        _, _, pgws, _ = self._grace_exchange({"muc": "muc1"})
+        self.assertEqual(pgws["muc"], ["muc1", "*muc2"])
+        self.assertEqual(self.broker_app.switch_holds[("muc", _PUBLIC_KEY)], hold)
+
+    def test_offline_grace_not_after_shutdown_or_drain(self):
+        # Each event: ("status" or "peers", payload)
+        for name, events in (
+            ("shutdown", [("status", 0), ("peers", -1)]),
+            ("shutdown, metric first", [("peers", -1), ("status", 0)]),
+            ("shutdown and start", [("status", 0), ("peers", -1), ("peers", 0)]),
+            ("drain", [("status", 2)]),
+            ("drain, then offline", [("status", 2), ("status", 0)]),
+            ("offline, then drain", [("status", 0), ("status", 2)]),
+        ):
+            with self.subTest(name):
+                self.broker_app.parker_worker_metrics.data.clear()
+                self._start_pgws()
+                for kind, payload in events:
+                    send = self._status if kind == "status" else self._peers
+                    send("muc1", payload)
+                _, _, pgws, _ = self._grace_exchange({"muc": "muc1"})
+                self.assertIn("*muc2", pgws["muc"])
+
+    def test_offline_grace_not_after_broker_start(self):
+        """The broker gets only the retained messages of a pgw that is already offline."""
+        self._start_pgws()
+        del self.broker_app.parker_worker_metrics.data["muc1"]
+        self._peers("muc1", 5)
+        self._status("muc1", 0)
+        _, _, pgws, _ = self._grace_exchange({"muc": "muc1"})
+        self.assertEqual(pgws["muc"], ["*muc2"])
+
+    def test_offline_grace_when_pgw_is_back(self):
+        """A pgw is back before its metrics are fresh. Each offline event starts the time again."""
+        self._start_pgws()
+        with self._at(200):
+            self._status("muc1", 0)
+            self._status("muc1", 1)
+            self._peers("muc2", 5)
+            _, _, pgws, _ = self._grace_exchange({"muc": "muc1"})
+            self.assertEqual(pgws["muc"], ["*muc1", "muc2"])
+        with self._at(300):
+            self._status("muc1", 0)
+        with self._at(450):
+            self._peers("muc2", 5)
+            _, _, pgws, _ = self._grace_exchange({"muc": "muc1"})
+            self.assertEqual(pgws["muc"], ["*muc1", "muc2"])
+
+    def test_offline_grace_keeps_primary_site(self):
+        """All pgws of a site are offline: its nodes stay, new nodes get the other site."""
+        self._start_pgws()
+        self._status("muc1", 0)
+        self._status("muc2", 0)
+        node = {"muc": "muc1", "vie": "vie1"}
+        for stored, kwargs, expected in (
+            (node, {}, ("muc", {"muc": ["*muc1"], "vie": ["*vie1"]})),
+            (node, {"grace": 0}, ("vie", {"vie": ["*vie1"]})),
+            ({}, {"primary": None}, ("vie", {"vie": ["*vie1"]})),
+            # A preferred site must have an online pgw.
+            (
+                {"vie": "vie1"},
+                {"primary": "vie", "query": {"preferred_site": "muc"}},
+                ("vie", {"vie": ["*vie1"]}),
+            ),
+        ):
+            with self.subTest(stored=stored, **kwargs):
+                self.assertEqual(self._grace_exchange(stored, **kwargs)[1:3], expected)
+
+        # The last handshake was on the other offline pgw: the node is there.
+        self._handshake(_multisite_config(), "muc2")
+        self.assertEqual(self._grace_exchange(node)[2]["muc"], ["*muc2"])
+        self.broker_app.site_handshakes.clear()
+
+        # No pgw is online at all.
+        self._status("vie1", 0)
+        self.assertEqual(
+            self._grace_exchange(node)[:3],
+            (200, "muc", {"muc": ["*muc1"], "vie": ["*vie1"]}),
+        )
+        self.assertEqual(self._grace_exchange({}, primary=None)[0], 400)
+        with self._at(181):
+            self.assertEqual(self._grace_exchange(node)[0], 400)
+
+    def test_offline_grace_with_several_brokers(self):
+        """Another broker failed over: its stored pgw wins, the node does not move back."""
+        self._start_pgws()
+        self._status("muc1", 0)
+        _, _, pgws, _ = self._grace_exchange({"muc": "muc2"})
+        self.assertEqual(pgws["muc"], ["*muc2"])
+        self._status("muc1", 1)
+        _, _, pgws, _ = self._grace_exchange({"muc": "muc2"})
+        self.assertEqual(pgws["muc"], ["muc1", "*muc2"])
+
+    def test_offline_grace_pauses_load_moves(self):
+        cfg_workers = config.Workers.from_dict(
+            {f"muc{i}": {"id": i, "pop": "muc"} for i in (1, 2, 3)}
+            | {"vie1": {"id": 4, "pop": "vie"}},
+            10,
+        )
+        self._start_pgws(muc2=100)
+        self.broker_app.parker_worker_data["muc3"] = dict(
+            self.broker_app.parker_worker_data["muc1"]
+        )
+        self._status("muc3", 1)
+        self._peers("muc3", 0)
+        self._status("muc1", 0)
+        build = _multisite_config
+
+        def with_three_pgws(**kwargs):
+            cfg = build(**kwargs)
+            cfg.workers = cfg_workers
+            return cfg
+
+        with mock.patch(f"{__name__}._multisite_config", with_three_pgws):
+            # muc2 is overloaded and muc is a standby site, so a load move is due.
+            _, _, pgws, _ = self._grace_exchange({"muc": "muc2"}, primary="vie")
+            self.assertEqual(pgws["muc"], ["*muc2", "muc3"])
+            with self._at(181):
+                for worker in ("muc2", "muc3"):
+                    self._peers(worker, 100 if worker == "muc2" else 0)
+                _, _, pgws, _ = self._grace_exchange({"muc": "muc2"}, primary="vie")
+            self.assertEqual(pgws["muc"], ["muc2", "*muc3"])
 
     def test_switch_to_draining_pgw_is_refused(self):
         cfg = _multisite_config()

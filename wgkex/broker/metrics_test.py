@@ -361,6 +361,21 @@ class TestLoadBalancing(unittest.TestCase):
         self.clock.now += 100000
         self.assertEqual(wm.get_best_worker("d")[0], "w1")
 
+    def test_offline_grace(self):
+        wm = self.collection()
+        self.add_worker(wm, "w1", 10)
+        self.assertFalse(wm.in_offline_grace("w1", "d", 60))
+        self.assertFalse(wm.in_offline_grace("unknown", "d", 60))
+        wm.set_offline("w1")
+        self.assertFalse(wm.in_offline_grace("w1", "d", 0))
+        self.assertFalse(wm.in_offline_grace("w1", "other", 60))
+        self.clock.now += 59
+        # A repeated offline status does not start the time again.
+        wm.set_offline("w1")
+        self.assertTrue(wm.in_offline_grace("w1", "d", 60))
+        self.clock.now += 1
+        self.assertFalse(wm.in_offline_grace("w1", "d", 60))
+
     def test_stale_metrics_change_topology(self):
         """A worker going stale counts as topology change for rebalancing."""
         wm = self.collection(metrics_max_age=180)

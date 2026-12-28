@@ -785,6 +785,10 @@ class Parker:
             switch_hold: After a node reports a switch (/api/v3/switch), the broker
                 gives the reported pgw for this time (seconds), while the pgw is
                 online and does not drain. 0: no hold.
+            offline_grace: After a pgw goes offline without a shutdown or a drain,
+                its nodes keep it for this time (seconds): a lost MQTT connection
+                does not stop the tunnels. The site also has no load moves in this
+                time. 0: fail over at once.
         """
 
         rebalance_tolerance: float = 0.2
@@ -792,6 +796,7 @@ class Parker:
         rebalance_max_moves: int = 2
         rebalance_window: float = 120
         switch_hold: float = 900
+        offline_grace: float = 180
 
     @dataclasses.dataclass(frozen=True)
     class IPAMCache:
@@ -1005,6 +1010,9 @@ class Parker:
         switch_hold = float(sel_cfg.get("switch_hold", defaults.switch_hold))
         if not math.isfinite(switch_hold) or switch_hold < 0:
             raise ValueError("parker.pgw_selection.switch_hold must be >= 0")
+        offline_grace = float(sel_cfg.get("offline_grace", defaults.offline_grace))
+        if not math.isfinite(offline_grace) or offline_grace < 0:
+            raise ValueError("parker.pgw_selection.offline_grace must be >= 0")
         return cls.PgwSelection(
             rebalance_tolerance=tolerance,
             rebalance_min_excess=min_excess,
@@ -1014,6 +1022,7 @@ class Parker:
                 "parker.pgw_selection.rebalance_window",
             ),
             switch_hold=switch_hold,
+            offline_grace=offline_grace,
         )
 
     @classmethod
