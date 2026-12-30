@@ -1502,7 +1502,10 @@ def handle_mqtt_message_parker_status(
     if status < 1:
         if parker_worker_metrics.get(worker).is_online():
             logger.warning(f"Marking Parker worker as offline: {worker}")
-            parker_worker_metrics.set_offline(worker)
+            sel_cfg = config.get_config().parker.pgw_selection
+            parker_worker_metrics.set_offline(
+                worker, stable_after=sel_cfg.offline_grace
+            )
         return
     if not parker_worker_metrics.get(worker).is_online():
         logger.warning(f"Marking Parker worker as online: {worker}")

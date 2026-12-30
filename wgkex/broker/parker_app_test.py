@@ -785,7 +785,7 @@ class TestBrokerApp(unittest.TestCase):
                 b"",
                 _message("parker/wireguard-worker/worker/status", b"0"),
             )
-        offline.assert_called_once_with("worker")
+        offline.assert_called_once_with("worker", stable_after=mock.ANY)
 
         offline_metrics = mock.MagicMock()
         offline_metrics.is_online.return_value = False
@@ -1324,20 +1324,29 @@ class TestBrokerApp(unittest.TestCase):
         self.assertEqual(pgws["muc"], ["*muc2"])
 
     def test_offline_grace_when_pgw_is_back(self):
-        """A pgw is back before its metrics are fresh. Each offline event starts the time again."""
+        """A short time online does not start the offline grace again."""
+
+        def metrics():
+            for worker in ("muc1", "muc2", "vie1"):
+                self._peers(worker, 5)
+
         self._start_pgws()
         with self._at(200):
+            metrics()
             self._status("muc1", 0)
             self._status("muc1", 1)
-            self._peers("muc2", 5)
             _, _, pgws, _ = self._grace_exchange({"muc": "muc1"})
             self.assertEqual(pgws["muc"], ["*muc1", "muc2"])
         with self._at(300):
+            metrics()
             self._status("muc1", 0)
-        with self._at(450):
-            self._peers("muc2", 5)
+        with self._at(379):
+            metrics()
             _, _, pgws, _ = self._grace_exchange({"muc": "muc1"})
             self.assertEqual(pgws["muc"], ["*muc1", "muc2"])
+        with self._at(380):
+            _, _, pgws, _ = self._grace_exchange({"muc": "muc1"})
+            self.assertEqual(pgws["muc"], ["*muc2"])
 
     def test_offline_grace_keeps_primary_site(self):
         """All pgws of a site are offline: its nodes stay, new nodes get the other site."""
@@ -1409,6 +1418,7 @@ class TestBrokerApp(unittest.TestCase):
             _, _, pgws, _ = self._grace_exchange({"muc": "muc2"}, primary="vie")
             self.assertEqual(pgws["muc"], ["*muc2", "muc3"])
             with self._at(181):
+                self._peers("vie1", 5)
                 for worker in ("muc2", "muc3"):
                     self._peers(worker, 100 if worker == "muc2" else 0)
                 _, _, pgws, _ = self._grace_exchange({"muc": "muc2"}, primary="vie")

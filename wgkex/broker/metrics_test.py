@@ -376,6 +376,63 @@ class TestLoadBalancing(unittest.TestCase):
         self.clock.now += 1
         self.assertFalse(wm.in_offline_grace("w1", "d", 60))
 
+    def _outage(self, wm, online_for):
+        """Brings w1 back with fresh metrics and takes it offline after online_for seconds."""
+        wm.set_online("w1")
+        self.clock.now += online_for
+        wm.update("w1", "d", CONNECTED_PEERS_METRIC, 10)
+        wm.set_offline("w1", stable_after=180)
+
+    def test_offline_grace_is_not_extended_by_flapping(self):
+        wm = self.collection(metrics_max_age=180)
+        self.add_worker(wm, "w1", 10)
+        wm.set_offline("w1", stable_after=180)
+        first = self.clock.now
+        for _ in range(20):
+            self.clock.now += 10
+            self._outage(wm, online_for=160)
+            self.assertEqual(
+                wm.in_offline_grace("w1", "d", 180), self.clock.now - first < 180
+            )
+
+    def test_offline_grace_again_after_a_stable_time(self):
+        wm = self.collection(metrics_max_age=180)
+        self.add_worker(wm, "w1", 10)
+        wm.set_offline("w1", stable_after=180)
+        self.clock.now += 1000
+        self._outage(wm, online_for=180)
+        self.clock.now += 179
+        self.assertTrue(wm.in_offline_grace("w1", "d", 180))
+
+    def test_offline_grace_again_after_a_shutdown(self):
+        wm = self.collection(metrics_max_age=180)
+        self.add_worker(wm, "w1", 10)
+        wm.update("w1", "d", CONNECTED_PEERS_METRIC, -1)
+        wm.set_offline("w1", stable_after=180)
+        self.clock.now += 10
+        wm.update("w1", "d", CONNECTED_PEERS_METRIC, 10)
+        self._outage(wm, online_for=10)
+        self.assertTrue(wm.in_offline_grace("w1", "d", 180))
+
+    def test_offline_grace_covers_late_will_after_reconnect(self):
+        """The will of the old connection can arrive after the new online status."""
+        wm = self.collection(metrics_max_age=180)
+        self.add_worker(wm, "w1", 10)
+        wm.set_online("w1")
+        self.clock.now += 3600
+        wm.update("w1", "d", CONNECTED_PEERS_METRIC, 10)
+        wm.set_online("w1")
+        wm.set_offline("w1", stable_after=180)
+        self.assertTrue(wm.in_offline_grace("w1", "d", 180))
+
+    def test_no_offline_grace_for_a_late_will(self):
+        """A last will that arrives after the metrics went stale gets no grace."""
+        wm = self.collection(metrics_max_age=180)
+        self.add_worker(wm, "w1", 10)
+        self.clock.now += 180
+        wm.set_offline("w1", stable_after=180)
+        self.assertFalse(wm.in_offline_grace("w1", "d", 180))
+
     def test_stale_metrics_change_topology(self):
         """A worker going stale counts as topology change for rebalancing."""
         wm = self.collection(metrics_max_age=180)
