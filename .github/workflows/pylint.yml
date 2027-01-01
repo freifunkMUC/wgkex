@@ -19,4 +19,4 @@ jobs:
         with:
           src: "./wgkex"
           # Pin ruff so new releases with additional default rules do not break CI.
-          version: "0.16.1"
+          version: "0.17.8"

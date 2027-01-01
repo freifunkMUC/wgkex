@@ -11,7 +11,7 @@ import socket
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import paho.mqtt.client as mqtt_client
@@ -754,7 +754,7 @@ def _base_response(req_data: ParkerQuery, addresses: dict[str, str], concentrato
     data = dataclasses.asdict(
         ParkerResponse(
             nonce=req_data.nonce,
-            time=int(datetime.now(tz=timezone.utc).timestamp()),
+            time=int(datetime.now(tz=UTC).timestamp()),
             id=req_data.pubkey,
             mtu=min(req_data.v6mtu, 1375),
             concentrators=concentrators,

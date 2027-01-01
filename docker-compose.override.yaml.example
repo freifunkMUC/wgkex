@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   mqtt:
     #profiles: ["do-not-start"]
