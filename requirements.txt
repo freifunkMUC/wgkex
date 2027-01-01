@@ -6,6 +6,6 @@ waitress~=3.0.0
 pynetbox~=7.6
 
 # Common
-prometheus-client~=0.26.0
+prometheus-client~=0.27.0
 paho-mqtt~=2.2.0
 cryptography~=51.0.0
