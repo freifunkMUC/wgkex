@@ -556,9 +556,9 @@ pynetbox==7.9.0 \
     --hash=sha256:a50e5caa07df1795a9706e5262a864cf371ae63592585191c1ad361d42695d8b \
     --hash=sha256:f0bc3c07f71ae9d564f14b37111fc749084601ed98d5c3c1ec8e94a08810892f
     # via -r requirements.txt
-pyroute2==0.9.7 \
-    --hash=sha256:01a2a3afe565a6acb0a0d5d8ac86c9682b6564407e3d9589070191ae94b737e8 \
-    --hash=sha256:a678b098478c46ec51d6bf9a03c3cd2ac0172dffa590e9e8c1eeab633d0c17c6
+pyroute2==0.9.8 \
+    --hash=sha256:4da73bd27ac317f482571fb5a88efd7ce8d7b5a823b0c7d405147d8d3d347458 \
+    --hash=sha256:ceaf4a5920a9fa8052195a714013c5920ba7644c43c99c5be665891837c8ce2c
     # via -r requirements.txt
 pyyaml==6.0.4 \
     --hash=sha256:070c22b6f490d6cc30912be9fb9ab1af9c752769b39b53616f6510c3f038ee6a \
