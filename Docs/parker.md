@@ -111,6 +111,7 @@ Broker:
   2. The stored primary site of the node (sticky), if it still has capacity.
   3. The site with the lowest load (nodes with this primary site / `weight`) that has capacity. With equal weights, the nodes spread equally.
 - A site has capacity when it has fewer nodes than `capacity` (no limit when not set). A preferred site and a new site must also have an online pgw.
+- For the primary site, a pgw counts as online only with recent metrics (`load_balancing.metrics_max_age`), unless no pgw of any site has them. The status alone can be stale when a pgw goes offline together with its MQTT node. The `sites` field still lists such a pgw.
 - When the stored site has no online pgw, the node gets another site for this response only. The broker does not store this site. When the stored site is online again, the next `/config` call gives the stored site again.
 - The IPAM stores the primary site with the prefix of the node (`"primary": true`). With NetBox, each broker counts the nodes per site in its IPAM cache (see [IPAM cache](#ipam-cache)).
 
