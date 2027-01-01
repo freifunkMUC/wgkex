@@ -1,4 +1,4 @@
-FROM gcr.io/bazel-public/bazel:9.3.3@sha256:5150663489eabb308d0a6510ad826d1183fd55020d0425510e219bf308c50545 AS builder
+FROM gcr.io/bazel-public/bazel:9.4.0@sha256:3a32c5bd5670655b2b6d582abfcd6c41c79116f1662a0d1d4c405b3b9ac774d8 AS builder
 # Make sure .bazelversion and the version of image are identical
 
 WORKDIR /wgkex
