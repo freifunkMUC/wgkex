@@ -103,6 +103,9 @@ key exchange, which assigns them to another worker. Brokers from before drain mo
 On `SIGINT` or `SIGTERM` (e.g. `docker stop`, systemd), the worker marks itself offline (status `0`) at the broker
 before exiting. If it is killed, its MQTT last will does the same.
 
+No last will arrives when a gateway goes offline together with the MQTT server it is connected to: its retained
+status stays `1`. The broker then notices the loss by the missing metrics (`load_balancing.metrics_max_age`).
+
 ### Planned reboot runbook
 
 1. Start draining: `docker kill -s USR1 <worker container>` or `touch /run/wgkex/drain`. The worker logs

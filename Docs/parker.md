@@ -121,10 +121,10 @@ Preferred pgw of a site:
   0. The pgw of a confirmed switch, during the switch hold (see [Switch](#switch)). It must be online and must not drain.
   1. The healthy pgw of the site with a fresh handshake event of the node (within `route_gate.handshake_max_age`).
   2. The healthy stored preferred pgw of the site.
-  3. The healthy pgw with the lowest load. This is a new placement, or a failover when the pgw of the node is not healthy. A failover has no delay and no rate limit.
+  3. The healthy pgw with the lowest load. This is a new placement, or a failover when the pgw of the node is not healthy. A failover has no rate limit and, except for the [offline grace](#offline-grace), no delay.
 - A small load difference does not move a node. Before, the node moved each time that two pgws had almost the same load, and its tunnel flapped between them.
 - The broker moves a node for load only when its pgw has more than `max(rebalance_min_excess, rebalance_tolerance * target)` peers above its target, and only to a pgw below its target. It moves at most `rebalance_max_moves` nodes per site in each `rebalance_window`. It moves standby-site tunnels first. A primary-site tunnel moves only after the pgw was overloaded for a full window without a standby move. A node with a fresh handshake does not move.
-- The counter `wgkex_broker_pgw_selections{site,reason}` shows the reason of each selection: `switch_hold`, `handshake`, `stored`, `new`, `failover` or `rebalance`.
+- The counter `wgkex_broker_pgw_selections{site,reason}` shows the reason of each selection: `switch_hold`, `offline_grace`, `handshake`, `stored`, `new`, `failover` or `rebalance`.
 
 Worker:
 - With `parker.route_gate`, a pgw installs the route to the prefix of a node only when the node has a fresh handshake (`handshake_max_age`) on this pgw. Thus only the active pgw attracts the return traffic. When the gate adds a route, the worker sends `parker/wireguard-worker/<worker>/handshake` with the public key and the handshake time.
@@ -140,8 +140,19 @@ Switch:
   - `409`: no fresh handshake yet, or the pgw drains. Try again.
   - `400`: bad public key, unknown site, or the pgw is not in the site. Do not try again.
   - `500`: the broker could not store the switch. Try again.
-- Switch hold: for `parker.pgw_selection.switch_hold` seconds (default 900, `0`: no hold), `/config` gives the reported pgw as the preferred pgw of the site. A handshake on another pgw or the load does not change it. A new switch call starts the hold again. The hold ends at once when the pgw goes offline or drains, and the normal failover applies. After the hold, the pgw stays because it is the stored preferred pgw.
+- Switch hold: for `parker.pgw_selection.switch_hold` seconds (default 900, `0`: no hold), `/config` gives the reported pgw as the preferred pgw of the site. A handshake on another pgw or the load does not change it. A new switch call starts the hold again. The hold ends when the pgw goes offline (after the [offline grace](#offline-grace)) or drains (at once), and the normal failover applies. After the hold, the pgw stays because it is the stored preferred pgw.
 - The broker sends the hold to the other brokers on `wireguard-broker/<broker>/ipam`. Brokers older than this change log an error for this message and ignore it.
+
+#### Offline grace
+
+A worker that loses its MQTT connection is offline for the broker, but its WireGuard tunnels still work. For `parker.pgw_selection.offline_grace` seconds (default 180, `0`: off) after the broker sees the pgw offline, `/config` still gives this pgw as the preferred pgw to the nodes that have it stored (or in a switch hold). If no other pgw of the site is online, the site also stays in the answer and stays the primary site of these nodes. The site has no load moves in this time.
+
+- A tunnel that is really dead: a node with active probes moves to another pgw or site by itself. Its fresh handshake on another pgw or its reported switch wins at once over the grace. A node without probes gets another pgw of the site with its first `/config` call after the grace.
+- No grace: the worker shut down (it publishes `-1` connected peers), it was draining, its metrics were already older than `metrics_max_age` (a last will that arrives late), or the broker started while the pgw was already offline.
+- New nodes and nodes with another stored pgw do not get the offline pgw.
+- Each broker measures the time itself. When one broker fails over first, the others follow, because they share the stored pgw.
+- The time starts again when the pgw goes offline after it was online for at least `offline_grace`. A pgw that goes offline again sooner keeps the start time of its last outage, so a flapping pgw does not hold its nodes for ever. Set it longer than a worker needs to connect to MQTT again: up to 2 x `mqtt.keepalive` until the worker sees the dead connection, plus the time to connect to another MQTT server.
+- The counter `wgkex_broker_pgw_selections{reason="offline_grace"}` and the log line `Keep <key> on offline pgw <pgw>` show the kept nodes.
 
 ### IPAM cache
 

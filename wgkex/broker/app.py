@@ -820,11 +820,13 @@ def _single_site_response(req_data: ParkerQuery) -> dict[str, Any]:
     return _base_response(req_data, _node_addresses(full_range6), concentrators)
 
 
-def _online_pgws(site: str) -> list[str]:
+def _online_pgws(site: str, grace_pgw: str | None = None) -> list[str]:
+    """The online pgws of a site, and the pgw that the node keeps (see _grace_pgw)."""
     return [
         worker
         for worker in config.get_config().workers.names_in_pop(site)
-        if worker in parker_worker_data and parker_worker_metrics.get(worker).online
+        if worker in parker_worker_data
+        and (worker == grace_pgw or parker_worker_metrics.get(worker).online)
     ]
 
 
@@ -848,8 +850,47 @@ def _primary_pgws(site: str) -> list[str]:
     return _online_pgws(site)
 
 
+def _stored_pgw(site: str, stored: list[str]) -> str | None:
+    site_pgws = config.get_config().workers.names_in_pop(site)
+    return next((w for w in stored if w in site_pgws), None)
+
+
+def _fresh_handshake_pgw(site: str, pubkey: str) -> str | None:
+    """The pgw of the site that reported a fresh handshake of the node, if any."""
+    reported = site_handshakes.get((site, pubkey))
+    if reported is None or time.monotonic() - reported[1] > _handshake_max_age():
+        return None
+    return reported[0]
+
+
+def _in_offline_grace(pgw: str) -> bool:
+    grace = config.get_config().parker.pgw_selection.offline_grace
+    return parker_worker_metrics.in_offline_grace(pgw, "parker", grace)
+
+
+def _grace_pgw(site: str, pubkey: str, stored: list[str]) -> str | None:
+    """The pgw that a node keeps although it is offline, if any.
+
+    A lost MQTT connection of a worker does not stop its tunnels. So a node keeps
+    its pgw for parker.pgw_selection.offline_grace seconds. If the tunnel is dead,
+    the node moves by itself: its fresh handshake on another pgw or its reported
+    switch wins.
+    """
+    pgw = _held_pgw(site, pubkey) or _stored_pgw(site, stored)
+    if pgw is None or parker_worker_metrics.is_online(pgw, "parker"):
+        return None
+    pgw = _fresh_handshake_pgw(site, pubkey) or pgw
+    if (
+        parker_worker_metrics.is_online(pgw, "parker")
+        or pgw not in parker_worker_data
+        or not _in_offline_grace(pgw)
+    ):
+        return None
+    return pgw
+
+
 def _select_primary_site(
-    pubkey: str, preferred: str | None
+    pubkey: str, preferred: str | None, grace_pgws: dict[str, str | None] | None = None
 ) -> tuple[str | None, str, str]:
     """Select the primary site of a node.
 
@@ -861,6 +902,8 @@ def _select_primary_site(
 
     When the stored site has no online pgw, the node gets another site for this
     response only. When the stored site is online again, the node gets it again.
+    A stored site also counts as online while the node keeps its pgw there
+    (grace_pgws: site -> pgw, see _grace_pgw).
 
     Returns:
         The stored primary site (None if there is none), the primary site to
@@ -909,7 +952,7 @@ def _select_primary_site(
     ):
         return stored, preferred, preferred
     if stored is not None and has_capacity(stored, False):
-        if _primary_pgws(stored):
+        if _primary_pgws(stored) or (grace_pgws or {}).get(stored):
             return stored, stored, stored
         return stored, stored, lowest_load(stored)
     target = lowest_load(stored)
@@ -917,9 +960,24 @@ def _select_primary_site(
 
 
 def _select_site_pgw(
-    site: str, pubkey: str, pgws: list[str], stored: list[str], standby: bool
+    site: str,
+    pubkey: str,
+    pgws: list[str],
+    stored: list[str],
+    standby: bool,
+    grace_pgw: str | None = None,
 ) -> str:
-    """Select the preferred pgw of a node in a site, see PgwSelector."""
+    """Select the preferred pgw of a node in a site, see _grace_pgw and PgwSelector."""
+    if grace_pgw is not None:
+        logger.info(
+            "Keep %s on offline pgw %s in site %s (offline_grace)",
+            pubkey,
+            grace_pgw,
+            site,
+        )
+        PGW_SELECTIONS.labels(site, "offline_grace").inc()
+        return grace_pgw
+
     sel_cfg = config.get_config().parker.pgw_selection
     pgw_selector.tolerance = sel_cfg.rebalance_tolerance
     pgw_selector.min_excess = sel_cfg.rebalance_min_excess
@@ -928,9 +986,7 @@ def _select_site_pgw(
 
     healthy = [w for w in pgws if parker_worker_metrics.is_online(w, "parker")]
     not_draining = [w for w in healthy if not parker_worker_metrics.is_draining(w)]
-    stored_pgw = next(
-        (w for w in stored if w in config.get_config().workers.names_in_pop(site)), None
-    )
+    stored_pgw = _stored_pgw(site, stored)
 
     held = _held_pgw(site, pubkey)
     if held is not None:
@@ -949,17 +1005,15 @@ def _select_site_pgw(
         del switch_holds[(site, pubkey)]
 
     healthy = not_draining or healthy or pgws
-    reported = site_handshakes.get((site, pubkey))
-    handshake_pgw = None
-    if reported is not None and time.monotonic() - reported[1] <= _handshake_max_age():
-        handshake_pgw = reported[0]
-
     selection = pgw_selector.select(
         site,
         parker_worker_metrics.site_loads(healthy),
-        handshake_pgw,
+        _fresh_handshake_pgw(site, pubkey),
         stored_pgw,
         standby,
+        load_moves=not any(
+            _in_offline_grace(w) for w in config.get_config().workers.names_in_pop(site)
+        ),
     )
     assert selection is not None
     if selection.pgw != stored_pgw:
@@ -983,8 +1037,16 @@ def _multisite_response(req_data: ParkerQuery) -> dict[str, Any]:
     """
     parker_cfg = config.get_config().parker
     workers_cfg = config.get_config().workers
+    site_names = list(parker_cfg.sites)
+    allocations = {
+        name: _allocate_range6(site_ipams[name], req_data.pubkey) for name in site_names
+    }
+    grace_pgws = {
+        name: _grace_pgw(name, req_data.pubkey, stored)
+        for name, (_, stored) in allocations.items()
+    }
     stored_primary, target, primary = _select_primary_site(
-        req_data.pubkey, req_data.preferred_site
+        req_data.pubkey, req_data.preferred_site, grace_pgws
     )
     if target != primary:
         logger.warning(
@@ -1000,7 +1062,6 @@ def _multisite_response(req_data: ParkerQuery) -> dict[str, Any]:
             stored_primary,
             target,
         )
-    site_names = list(parker_cfg.sites)
 
     logger.info(
         "wg_api_v3_key_exchange: Key:%s primary_site:%s",
@@ -1008,15 +1069,12 @@ def _multisite_response(req_data: ParkerQuery) -> dict[str, Any]:
         primary,
     )
 
-    allocations = {
-        name: _allocate_range6(site_ipams[name], req_data.pubkey) for name in site_names
-    }
     sites: dict[str, dict[str, Any]] = {}
     concentrators = []
     for name in site_names:
         site = parker_cfg.sites[name]
         full_range6, old_selected_concentrators = allocations[name]
-        pgws = _online_pgws(name)
+        pgws = _online_pgws(name, grace_pgws[name])
         if not pgws:
             logger.warning("No pgw online in site %s", name)
             continue
@@ -1026,6 +1084,7 @@ def _multisite_response(req_data: ParkerQuery) -> dict[str, Any]:
             pgws,
             old_selected_concentrators,
             standby=name != primary,
+            grace_pgw=grace_pgws[name],
         )
         _count_new_peer(preferred, req_data.pubkey, old_selected_concentrators)
         _provision(
@@ -1443,7 +1502,10 @@ def handle_mqtt_message_parker_status(
     if status < 1:
         if parker_worker_metrics.get(worker).is_online():
             logger.warning(f"Marking Parker worker as offline: {worker}")
-            parker_worker_metrics.set_offline(worker)
+            sel_cfg = config.get_config().parker.pgw_selection
+            parker_worker_metrics.set_offline(
+                worker, stable_after=sel_cfg.offline_grace
+            )
         return
     if not parker_worker_metrics.get(worker).is_online():
         logger.warning(f"Marking Parker worker as online: {worker}")

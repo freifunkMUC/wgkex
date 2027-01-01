@@ -238,6 +238,7 @@ parker:
   #  rebalance_max_moves: 2     # maximum moves per site and window. 0: no load moves
   #  rebalance_window: 120      # seconds
   #  switch_hold: 900          # seconds: /config keeps the pgw of a confirmed switch. 0: no hold
+  #  offline_grace: 180        # seconds: nodes keep a pgw that lost its MQTT connection. 0: fail over at once
   # [broker] Optional. Gluon domain (query parameter "domain" of the node) -> captive portal API
   # URI (RFC 8908). The node sends it in DHCPv4 option 114. Domains without a URI get no option.
   #captive_portal_urls:

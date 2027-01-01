@@ -22,6 +22,11 @@ class WorkerMetrics:
     draining: bool = False
     #            domain -> time the connected peers metric was last received
     updated_at: dict[str, float] = dataclasses.field(default_factory=dict)
+    # Time the worker last went offline, None if it shut down or was draining. Kept when it is
+    # online again, because its metrics can still be stale then.
+    offline_since: float | None = None
+    # Time the worker last went from offline to online
+    online_since: float | None = None
 
     def is_online(
         self, domain: str = "", now: float | None = None, max_age: float = 0
@@ -201,6 +206,9 @@ class WorkerMetricsCollection:
             wm.set_metric(domain, metric, value)
             if metric == CONNECTED_PEERS_METRIC:
                 wm.updated_at[domain] = self.clock()
+                if isinstance(value, int) and value < 0:
+                    # Workers publish -1 when they shut down
+                    wm.offline_since = None
             self._refresh_topology()
 
             if (
@@ -219,7 +227,10 @@ class WorkerMetricsCollection:
         with self._lock:
             if worker not in self.data:
                 self.data[worker] = WorkerMetrics(worker)
-            self.data[worker].online = True
+            wm = self.data[worker]
+            if not wm.online:
+                wm.online_since = self.clock()
+            wm.online = True
             self._refresh_topology()
 
     def set_draining(self, worker: str, draining: bool) -> None:
@@ -228,13 +239,53 @@ class WorkerMetricsCollection:
                 self.data[worker] = WorkerMetrics(worker)
             self.data[worker].draining = draining
 
-    def set_offline(self, worker: str) -> None:
+    def set_offline(self, worker: str, stable_after: float = 0) -> None:
+        """Marks a worker as offline and notes whether it gets an offline grace.
+
+        No grace after a shutdown or a drain, or if the metrics were already stale. A worker
+        that was online for less than stable_after seconds since its last outage keeps the
+        start time of that outage, so that a flapping worker does not extend its grace.
+        """
         with self._lock:
             if worker in self.data and self.data[worker].online:
-                self.data[worker].online = False
-                self.data[worker].draining = False
+                wm = self.data[worker]
+                planned = wm.draining or any(
+                    metrics.get(CONNECTED_PEERS_METRIC, 0) < 0
+                    for metrics in wm.domain_data.values()
+                )
+                now = self.clock()
+                # Metrics are far more frequent than metrics_max_age. A worker without them was
+                # gone before this status arrived, e.g. a late last will after an outage.
+                stale = (
+                    self.metrics_max_age > 0
+                    and bool(wm.updated_at)
+                    and now - max(wm.updated_at.values()) >= self.metrics_max_age
+                )
+                flapping = (
+                    wm.offline_since is not None
+                    and wm.online_since is not None
+                    and now - wm.online_since < stable_after
+                )
+                if planned or stale:
+                    wm.offline_since = None
+                elif not flapping:
+                    wm.offline_since = now
+                wm.online = False
+                wm.draining = False
                 self._refresh_topology()
                 self._prune_pending(lambda p: p.worker == worker)
+
+    def in_offline_grace(self, worker: str, domain: str, grace: float) -> bool:
+        """Whether a worker went offline within the last grace seconds, without a shutdown or a drain."""
+        with self._lock:
+            wm = self.data.get(worker)
+            return (
+                wm is not None
+                and wm.offline_since is not None
+                and self.clock() - wm.offline_since < grace
+                and not wm.draining
+                and wm.get_domain_metrics(domain).get(CONNECTED_PEERS_METRIC, -1) >= 0
+            )
 
     def record_assignment(self, worker: str, domain: str, public_key: str) -> None:
         """Remembers that a peer was assigned to a worker, replacing an older assignment of the same peer."""

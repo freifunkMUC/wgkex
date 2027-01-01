@@ -447,12 +447,16 @@ class TestConfig(unittest.TestCase):
             "rebalance_max_moves": 0,
             "rebalance_window": 60,
             "switch_hold": 0,
+            "offline_grace": 0,
         }
         parsed = config.Parker.from_dict(parker).pgw_selection
-        self.assertEqual(parsed, config.Parker.PgwSelection(0.2, 10, 0, 60, 0))
+        self.assertEqual(parsed, config.Parker.PgwSelection(0.2, 10, 0, 60, 0, 0))
         self.assertEqual(config.Parker.PgwSelection().switch_hold, 900)
+        self.assertEqual(config.Parker.PgwSelection().offline_grace, 180)
         for bad in (
             {"switch_hold": -1},
+            {"offline_grace": -1},
+            {"offline_grace": "nan"},
             {"rebalance_tolerance": -1},
             {"rebalance_max_moves": -1},
             {"rebalance_window": 0},
