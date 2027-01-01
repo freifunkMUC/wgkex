@@ -1,6 +1,6 @@
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import pynetbox
@@ -202,7 +202,7 @@ class NetboxIPAM:
             description = _describe(
                 {
                     "pubkey": pubkey,
-                    "last_allocated_on": datetime.now(tz=timezone.utc).isoformat(
+                    "last_allocated_on": datetime.now(tz=UTC).isoformat(
                         timespec="seconds"
                     ),
                     "created_by": "wgkex",
@@ -304,7 +304,7 @@ class NetboxIPAM:
             raise PrefixConflict(
                 f"Prefix {prefix} belongs to another node, not {pubkey}"
             )
-        now = datetime.now(tz=timezone.utc).isoformat(timespec="seconds")
+        now = datetime.now(tz=UTC).isoformat(timespec="seconds")
         # last_seen is also the time of this write; one timestamp keeps the description short.
         record.description = _describe(
             {
@@ -406,7 +406,7 @@ class NetboxIPAM:
 
     def mark_seen(self, pubkeys: set[str]) -> int:
         """Set last_seen to now on the node prefixes of these keys that have no last_seen."""
-        now = datetime.now(tz=timezone.utc).isoformat(timespec="seconds")
+        now = datetime.now(tz=UTC).isoformat(timespec="seconds")
         count = 0
         for pubkey, desc, record in self._node_prefixes():
             if pubkey in pubkeys and "last_seen" not in desc:
